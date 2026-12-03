@@ -1,6 +1,7 @@
 #include "nanoxgen/xgen_classic_runtime.h"
 #include "nanoxgen/detail/decimal_parse.h"
 #include "nanoxgen/seexpr_noise_table.h"
+#include "xgen_classic_path.h"
 
 #include <algorithm>
 #include <array>
@@ -1220,7 +1221,9 @@ void build_clump_noise_axis(
 
 ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
     const ClassicDescription &description,
-    std::span<const ClassicAttribute> palette_attributes) {
+    std::span<const ClassicAttribute> palette_attributes,
+    const std::filesystem::path &description_directory,
+    std::string_view patch_name) {
     ClassicFloatRuntimePlan result{};
     const auto compile_bound = [&](const ClassicObject &object,
                                    const ClassicAttribute &attribute) {
@@ -1292,10 +1295,49 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
             const std::uint32_t mode = parse_uint_attribute(
                 find_classic_attribute(object.attributes, "mode"), 0u,
                 "NoiseFXModule mode");
-            if (mode != 0u) {
+            if (mode > 1u) {
                 result.fallback_reasons.push_back(
                     "NoiseFXModule " + object_name(object) +
-                    ": only mode 0 is implemented");
+                    ": unknown mode " + std::to_string(mode));
+                continue;
+            }
+            if (mode == 1u) {
+                const std::string name = object_name(object);
+                const ClassicAttribute *directory =
+                    find_classic_attribute(object.attributes, "bakeDir");
+                if (directory == nullptr || directory->value.empty() ||
+                    description_directory.empty() || patch_name.empty()) {
+                    result.fallback_reasons.push_back(
+                        "NoiseFXModule " + name +
+                        ": baked XPD path or patch binding is missing");
+                    continue;
+                }
+                std::string value = directory->value;
+                constexpr std::string_view token{"${FXMODULE}"};
+                std::size_t offset = 0u;
+                while ((offset = value.find(token, offset)) !=
+                       std::string::npos) {
+                    value.replace(offset, token.size(), name);
+                    offset += name.size();
+                }
+                try {
+                    ClassicFloatNoiseModule noise{};
+                    noise.mode = mode;
+                    noise.name = name;
+                    noise.baked = true;
+                    noise.baked_file =
+                        detail::resolve_classic_description_file(
+                            value, description_directory,
+                            std::string{patch_name} + ".xpd", ".xpd");
+                    const std::uint32_t index =
+                        static_cast<std::uint32_t>(result.noises.size());
+                    result.noises.emplace_back(std::move(noise));
+                    result.effects.push_back(
+                        {ClassicFloatEffectType::Noise, index});
+                } catch (const std::exception &error) {
+                    result.fallback_reasons.push_back(
+                        "NoiseFXModule " + name + ": " + error.what());
+                }
                 continue;
             }
             const auto attribute = [&](std::string_view name) {
@@ -1315,7 +1357,7 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
                     compile_bound(object, *attribute("frequency")),
                     compile_bound(object, *attribute("correlation")),
                     compile_bound(object, *attribute("preserveLength")),
-                    mode};
+                    mode, object_name(object), {}, false};
                 bool valid = true;
                 valid &= validate_inputs(noise.mask, result.fallback_reasons);
                 valid &= validate_inputs(

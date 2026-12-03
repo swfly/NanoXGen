@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -764,6 +765,117 @@ void test_description_root_resolution() {
     require(rejected, "unsafe Classic description path component was accepted");
 }
 
+void test_baked_noise_xpd_binding() {
+    const auto stamp = std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count();
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() /
+        ("nanoxgen-baked-noise-" + std::to_string(stamp));
+    std::filesystem::create_directories(directory);
+    const auto cleanup = [&] {
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+    };
+    try {
+        std::vector<std::byte> bytes;
+        const auto u8 = [&](std::uint8_t value) {
+            bytes.push_back(static_cast<std::byte>(value));
+        };
+        const auto u32 = [&](std::uint32_t value) {
+            for (unsigned int shift = 0u; shift < 32u; shift += 8u) {
+                u8(static_cast<std::uint8_t>(value >> shift));
+            }
+        };
+        const auto u64 = [&](std::uint64_t value) {
+            u32(static_cast<std::uint32_t>(value));
+            u32(static_cast<std::uint32_t>(value >> 32u));
+        };
+        const auto f32 = [&](float value) {
+            u32(std::bit_cast<std::uint32_t>(value));
+        };
+        for (const char value : std::string{"XPD3"}) {
+            u8(static_cast<std::uint8_t>(value));
+        }
+        u8(0u);
+        u32(1u);
+        u8(1u);
+        f32(1.0f);
+        u32(3u);
+        u32(3u);
+        u32(1u);
+        u32(8u);
+        for (const char value : std::string{"NoiseFX"}) {
+            u8(static_cast<std::uint8_t>(value));
+        }
+        u8(0u);
+        u32(7u);
+        u32(0u);
+        u32(0u);
+        u32(1u);
+        u32(7u);
+        u32(1u);
+        const std::size_t block_offset = bytes.size();
+        u64(0u);
+        const std::uint64_t payload_offset = bytes.size();
+        for (const float value :
+             {1.0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f, 0.6f}) {
+            f32(value);
+        }
+        for (unsigned int byte = 0u; byte < 8u; ++byte) {
+            bytes[block_offset + byte] = static_cast<std::byte>(
+                (payload_offset >> (8u * byte)) & 0xffu);
+        }
+        const std::filesystem::path cache_path = directory / "patch.xpd";
+        std::ofstream output{cache_path, std::ios::binary};
+        output.write(
+            reinterpret_cast<const char *>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+        output.close();
+        require(output.good(), "cannot write baked NoiseFX XPD fixture");
+
+        nanoxgen::ClassicFloatNoiseModule noise{};
+        noise.name = "Noise1";
+        noise.baked = true;
+        noise.baked_file = cache_path;
+        nanoxgen::ClassicRootPlan roots{};
+        roots.patch_names = {"patch"};
+        roots.primitive_ids = {0u};
+        roots.roots.resize(1u);
+        roots.roots.front().surface_face_id = 7u;
+        const std::vector<nanoxgen::Vec3> offsets =
+            nanoxgen::load_xgen_classic_baked_noise_offsets(
+                noise, "description", "patch", roots, 3u);
+        require(offsets.size() == 3u,
+                "baked NoiseFX offset count mismatch");
+        require(offsets[0].x == 0.0f && offsets[0].y == 0.0f &&
+                    offsets[0].z == 0.0f,
+                "baked NoiseFX moved the strand root");
+        require(offsets[1].x == 0.1f && offsets[1].y == 0.2f &&
+                    offsets[1].z == 0.3f &&
+                    offsets[2].x == 0.4f && offsets[2].y == 0.5f &&
+                    offsets[2].z == 0.6f,
+                "baked NoiseFX CV offsets were not decoded");
+
+        roots.primitive_ids.front() = 1u;
+        bool missing_record_rejected = false;
+        try {
+            (void)nanoxgen::load_xgen_classic_baked_noise_offsets(
+                noise, "description", "patch", roots, 3u);
+        } catch (const std::runtime_error &error) {
+            missing_record_rejected =
+                std::string{error.what()}.find("needs fallback") !=
+                std::string::npos;
+        }
+        require(missing_record_rejected,
+                "missing baked NoiseFX primitive did not request fallback");
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
 } // namespace
 
 int main() try {
@@ -778,6 +890,7 @@ int main() try {
     test_motion_root_rebind_and_duplicate_identity();
     test_motion_sampling_contract();
     test_description_root_resolution();
+    test_baked_noise_xpd_binding();
     std::cout << "Classic root generation tests passed\n";
     return 0;
 } catch (const std::exception &error) {

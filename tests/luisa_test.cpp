@@ -179,6 +179,144 @@ void test_external_device_collection_compile(
         "external-device Classic motion encode accepted duplicate placements");
 }
 
+double test_baked_noise_dispatch(Device &device, Stream &stream) {
+    nanoxgen::ClassicFloatRuntimePlan plan{};
+    plan.description_name = "baked_noise_dispatch";
+    plan.fx_cv_count = 3u;
+    nanoxgen::ClassicFloatNoiseModule noise{};
+    noise.name = "Noise1";
+    noise.mode = 1u;
+    noise.baked = true;
+    plan.noises.push_back(noise);
+    plan.effects.push_back(
+        {nanoxgen::ClassicFloatEffectType::Noise, 0u});
+    const std::array<nanoxgen::luisa_backend::ClassicCollectionCompileInput, 1u>
+        inputs{{{&plan, 3u, {}, true}}};
+    auto pipeline =
+        nanoxgen::luisa_backend::compile_classic_collection(device, inputs);
+    if (pipeline.compile_stats().kernel_count != 4u) {
+        throw std::runtime_error(
+            "baked NoiseFX did not compile its dedicated kernel");
+    }
+
+    const std::array<nanoxgen::RootSample, 1u> roots{{
+        {{0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.25f, 0.75f},
+         0u, {0.0f, 0.0f}, 7u},
+    }};
+    const std::array<std::uint32_t, 2u> offsets{{0u, 1u}};
+    const std::array<nanoxgen::ClassicGuideInfluence, 1u> influences{{
+        {0u, 1.0f},
+    }};
+    const std::array<luisa::float3, 3u> guides{{
+        {0.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, 2.0f, 0.0f},
+    }};
+    const std::array<std::uint32_t, 2u> root_runtime{{0u, 0u}};
+    const std::array<float, 1u> runtime_inputs{{0.0f}};
+    const std::array<luisa::float3, 1u> tangent{{{1.0f, 0.0f, 0.0f}}};
+    const std::array<luisa::float3, 1u> noise_domain{{
+        {0.0f, 0.0f, 0.0f},
+    }};
+    const std::array<luisa::float3, 3u> baked_offsets{{
+        {0.0f, 0.0f, 0.0f},
+        {0.2f, 0.1f, 0.3f},
+        {-0.1f, 0.2f, 0.05f},
+    }};
+
+    auto root_buffer = device.create_byte_buffer(sizeof(roots));
+    auto influence_offsets =
+        device.create_buffer<std::uint32_t>(offsets.size());
+    auto influence_buffer = device.create_byte_buffer(sizeof(influences));
+    auto guide_buffer = device.create_buffer<luisa::float3>(guides.size());
+    auto root_runtime_buffer =
+        device.create_buffer<std::uint32_t>(root_runtime.size());
+    auto runtime_input_buffer =
+        device.create_buffer<float>(runtime_inputs.size());
+    auto tangent_buffer = device.create_buffer<luisa::float3>(tangent.size());
+    auto noise_domain_buffer =
+        device.create_buffer<luisa::float3>(noise_domain.size());
+    auto baked_offset_buffer =
+        device.create_buffer<luisa::float3>(baked_offsets.size());
+    auto points_a = device.create_buffer<luisa::float4>(guides.size());
+    auto points_b = device.create_buffer<luisa::float4>(guides.size());
+    auto states = device.create_buffer<luisa::float4>(1u);
+    const std::array<BufferView<luisa::float3>, 1u> baked_views{{
+        baked_offset_buffer.view(),
+    }};
+    const nanoxgen::luisa_backend::ClassicCollectionDispatchResources
+        resources{
+            root_buffer.view(), influence_offsets.view(),
+            influence_buffer.view(), guide_buffer.view(),
+            root_runtime_buffer.view(), runtime_input_buffer.view(),
+            tangent_buffer.view(), noise_domain_buffer.view(),
+            points_a.view(), points_b.view(), states.view(),
+            {}, {}, {}, {}, {}, 0.0f, baked_views};
+    std::array<luisa::float4, 3u> output{};
+    stream << root_buffer.copy_from(roots.data())
+           << influence_offsets.copy_from(offsets.data())
+           << influence_buffer.copy_from(influences.data())
+           << guide_buffer.copy_from(guides.data())
+           << root_runtime_buffer.copy_from(root_runtime.data())
+           << runtime_input_buffer.copy_from(runtime_inputs.data())
+           << tangent_buffer.copy_from(tangent.data())
+           << noise_domain_buffer.copy_from(noise_domain.data())
+           << baked_offset_buffer.copy_from(baked_offsets.data());
+    pipeline.encode(stream, 0u, resources, 1u);
+    stream << synchronize();
+    const auto dispatch_begin = std::chrono::steady_clock::now();
+    pipeline.encode(stream, 0u, resources, 1u);
+    stream << points_a.copy_to(luisa::span{output}) << synchronize();
+    const double second_dispatch_ms =
+        milliseconds(std::chrono::steady_clock::now() - dispatch_begin);
+
+    const std::array<luisa::float3, 3u> expected{{
+        {0.0f, 0.0f, 0.0f},
+        {0.2f, 1.3f, 0.1f},
+        {-0.1f, 2.05f, 0.2f},
+    }};
+    for (std::size_t cv = 0u; cv < output.size(); ++cv) {
+        if (std::abs(output[cv].x - expected[cv].x) > 1.0e-6f ||
+            std::abs(output[cv].y - expected[cv].y) > 1.0e-6f ||
+            std::abs(output[cv].z - expected[cv].z) > 1.0e-6f) {
+            throw std::runtime_error(
+                "baked NoiseFX CUDA output did not match its local CV offsets");
+        }
+    }
+
+    auto motion_points_a = device.create_buffer<luisa::float4>(guides.size());
+    auto motion_points_b = device.create_buffer<luisa::float4>(guides.size());
+    auto motion_states = device.create_buffer<luisa::float4>(1u);
+    const nanoxgen::luisa_backend::ClassicCollectionDispatchResources
+        motion_resources{
+            root_buffer.view(), influence_offsets.view(),
+            influence_buffer.view(), guide_buffer.view(),
+            root_runtime_buffer.view(), runtime_input_buffer.view(),
+            tangent_buffer.view(), noise_domain_buffer.view(),
+            motion_points_a.view(), motion_points_b.view(),
+            motion_states.view(), {}, {}, {}, {}, {}, 0.0f, baked_views};
+    const std::array<
+        nanoxgen::luisa_backend::ClassicCollectionDispatchResources, 1u>
+        motion_samples{{motion_resources}};
+    const std::array<float, 1u> placements{{0.0f}};
+    const std::array<std::uint32_t, 1u> deformation_sources{{0u}};
+    std::array<luisa::float4, 3u> motion_output{};
+    pipeline.encode_motion(
+        stream, 0u, motion_samples, placements,
+        deformation_sources, 1u);
+    stream << motion_points_a.copy_to(luisa::span{motion_output})
+           << synchronize();
+    for (std::size_t cv = 0u; cv < motion_output.size(); ++cv) {
+        if (std::abs(motion_output[cv].x - expected[cv].x) > 1.0e-6f ||
+            std::abs(motion_output[cv].y - expected[cv].y) > 1.0e-6f ||
+            std::abs(motion_output[cv].z - expected[cv].z) > 1.0e-6f) {
+            throw std::runtime_error(
+                "baked NoiseFX motion dispatch changed the CV offsets");
+        }
+    }
+    return second_dispatch_ms;
+}
+
 nanoxgen::Asset make_luisa_generation_asset() {
     nanoxgen::AssetBuildInput input{};
     input.positions = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f},
@@ -580,6 +718,8 @@ int main(int argc, char **argv) try {
     }
     Stream stream = device.create_stream();
     test_external_device_collection_compile(device, stream);
+    const double baked_noise_second_dispatch_ms =
+        test_baked_noise_dispatch(device, stream);
 
     constexpr std::uint32_t count = 65536u;
     std::vector<std::uint32_t> input(count);
@@ -815,6 +955,8 @@ int main(int argc, char **argv) try {
               << generation_max_absolute_error
               << ",\"luisa_classic_effects_max_absolute_error\":"
               << classic_effects_max_absolute_error
+              << ",\"baked_noise_second_dispatch_ms\":"
+              << baked_noise_second_dispatch_ms
               << ",\"checksum\":\"0x" << std::hex << checksum
               << "\"}\n";
     return 0;

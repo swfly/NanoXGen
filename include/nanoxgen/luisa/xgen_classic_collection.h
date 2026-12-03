@@ -77,6 +77,8 @@ struct ClassicCollectionDispatchResources {
     // Current XGen frame for runtime expressions. Motion samples bind
     // frame + lookup_offset independently without recompiling kernels.
     float frame{};
+    std::span<const luisa::compute::BufferView<luisa::float3>>
+        baked_noise_offsets;
 };
 
 class ClassicCollectionPipeline {

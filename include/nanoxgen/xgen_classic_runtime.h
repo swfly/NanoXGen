@@ -6,6 +6,7 @@
 #include "nanoxgen/xgen_expression.h"
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -37,6 +38,9 @@ struct ClassicFloatNoiseModule {
     ClassicFloatRuntimeExpression correlation;
     ClassicFloatRuntimeExpression preserve_length;
     std::uint32_t mode{};
+    std::string name;
+    std::filesystem::path baked_file;
+    bool baked{};
 };
 
 struct ClassicFloatClumpModule {
@@ -183,7 +187,9 @@ struct ClassicFloatRuntimeContext {
 
 [[nodiscard]] ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
     const ClassicDescription &description,
-    std::span<const ClassicAttribute> palette_attributes = {});
+    std::span<const ClassicAttribute> palette_attributes = {},
+    const std::filesystem::path &description_directory = {},
+    std::string_view patch_name = {});
 
 // Compile one description-level custom_float_* expression through the same
 // scalar lowering used by primitive and FX attributes. External input arrays

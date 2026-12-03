@@ -3,6 +3,7 @@
 #include "nanoxgen/xgen_classic.h"
 #include "nanoxgen/xgen_classic_clump.h"
 #include "nanoxgen/xgen_classic_roots.h"
+#include "nanoxgen/xpd.h"
 #include "xgen_classic_path.h"
 
 #include <algorithm>
@@ -12,8 +13,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace nanoxgen {
 namespace {
@@ -132,7 +135,136 @@ std::filesystem::path resolve_guide_cache_path(
         "guides.abc", ".abc");
 }
 
+std::uint64_t baked_noise_key(
+    std::uint32_t face_id, std::uint32_t primitive_id) noexcept {
+    return (static_cast<std::uint64_t>(face_id) << 32u) | primitive_id;
+}
+
+std::vector<Vec3> load_baked_noise_offsets(
+    const ClassicFloatNoiseModule &noise,
+    std::string_view description,
+    std::string_view patch,
+    const ClassicRootPlan &roots,
+    std::uint32_t cvs_per_strand) {
+    const auto fail = [&](std::string_view reason) -> void {
+        throw std::runtime_error(
+            "Classic collection description '" + std::string{description} +
+            "' needs fallback: NoiseFXModule " + noise.name + ": " +
+            std::string{reason});
+    };
+    if (!noise.baked || cvs_per_strand < 2u ||
+        roots.roots.size() != roots.primitive_ids.size() ||
+        roots.roots.size() != roots.patch_names.size()) {
+        fail("root or CV binding is inconsistent");
+    }
+    if (std::any_of(
+            roots.patch_names.begin(), roots.patch_names.end(),
+            [&](const std::string &name) { return name != patch; })) {
+        fail("one baked XPD file cannot bind multiple patches");
+    }
+
+    XpdDocument document;
+    try {
+        document = load_xpd_document(noise.baked_file);
+    } catch (const std::exception &error) {
+        fail("cannot load '" + noise.baked_file.string() + "': " +
+             error.what());
+    }
+    if (document.primitive_type != XpdPrimitiveType::Spline ||
+        document.coordinate_space != XpdCoordinateSpace::Micro ||
+        document.cv_count != cvs_per_strand) {
+        fail("XPD spline coordinate space or CV count is unsupported");
+    }
+    const auto block = std::find_if(
+        document.blocks.begin(), document.blocks.end(),
+        [](const XpdBlockInfo &value) { return value.name == "NoiseFX"; });
+    const std::uint64_t expected_floats =
+        1u + static_cast<std::uint64_t>(cvs_per_strand - 1u) * 3u;
+    if (block == document.blocks.end() ||
+        block->floats_per_primitive != expected_floats) {
+        fail("XPD NoiseFX block has an unsupported record layout");
+    }
+    const std::size_t block_index = static_cast<std::size_t>(
+        block - document.blocks.begin());
+    std::unordered_map<
+        std::uint64_t, std::pair<std::size_t, std::uint32_t>> records;
+    std::vector<float> record(block->floats_per_primitive);
+    for (std::size_t face_index = 0u;
+         face_index < document.faces.size(); ++face_index) {
+        const XpdFaceInfo &face = document.faces[face_index];
+        if (face.face_id < 0) {
+            fail("XPD contains a negative patch face ID");
+        }
+        for (std::uint32_t primitive = 0u;
+             primitive < face.primitive_count; ++primitive) {
+            copy_xpd_primitive(
+                document, face_index, block_index, primitive, record);
+            const float id_value = record.front();
+            const float rounded_id = std::round(id_value);
+            if (!std::isfinite(id_value) || id_value < 1.0f ||
+                id_value != rounded_id ||
+                static_cast<double>(rounded_id) >
+                    static_cast<double>(
+                        std::numeric_limits<std::uint32_t>::max())) {
+                fail("XPD contains an invalid one-based primitive ID");
+            }
+            const auto [unused, inserted] = records.emplace(
+                baked_noise_key(
+                    static_cast<std::uint32_t>(face.face_id),
+                    static_cast<std::uint32_t>(rounded_id)),
+                std::pair{face_index, primitive});
+            (void)unused;
+            if (!inserted) {
+                fail("XPD contains a duplicate face/primitive ID");
+            }
+        }
+    }
+
+    if (roots.roots.size() >
+        std::numeric_limits<std::size_t>::max() / cvs_per_strand) {
+        fail("baked offset table size overflows");
+    }
+    std::vector<Vec3> offsets(roots.roots.size() * cvs_per_strand);
+    for (std::size_t strand = 0u; strand < roots.roots.size(); ++strand) {
+        if (roots.primitive_ids[strand] ==
+            std::numeric_limits<std::uint32_t>::max()) {
+            fail("root primitive ID cannot be represented by XPD");
+        }
+        const std::uint32_t xpd_primitive_id =
+            roots.primitive_ids[strand] + 1u;
+        const auto found = records.find(baked_noise_key(
+            roots.roots[strand].surface_face_id, xpd_primitive_id));
+        if (found == records.end()) {
+            fail("XPD has no record for a generated strand");
+        }
+        copy_xpd_primitive(
+            document, found->second.first, block_index,
+            found->second.second, record);
+        for (std::uint32_t cv = 1u; cv < cvs_per_strand; ++cv) {
+            const std::size_t offset = 1u + 3u * (cv - 1u);
+            const Vec3 value{
+                record[offset], record[offset + 1u], record[offset + 2u]};
+            if (!std::isfinite(value.x) || !std::isfinite(value.y) ||
+                !std::isfinite(value.z)) {
+                fail("XPD contains a non-finite CV offset");
+            }
+            offsets[strand * cvs_per_strand + cv] = value;
+        }
+    }
+    return offsets;
+}
+
 } // namespace
+
+std::vector<Vec3> load_xgen_classic_baked_noise_offsets(
+    const ClassicFloatNoiseModule &noise,
+    std::string_view description,
+    std::string_view patch,
+    const ClassicRootPlan &roots,
+    std::uint32_t cvs_per_strand) {
+    return load_baked_noise_offsets(
+        noise, description, patch, roots, cvs_per_strand);
+}
 
 std::filesystem::path resolve_xgen_classic_descriptions_root(
     const ClassicCollection &collection,
@@ -346,8 +478,14 @@ build_xgen_classic_collection_execution_plan(
             collection.descriptions[index];
         ClassicCollectionExecutionDescription output{};
         output.name = description.name;
+        const std::filesystem::path description_directory =
+            resolved_descriptions_root / description.name;
         output.runtime = compile_xgen_classic_float_runtime_plan(
-            description, collection.palette_attributes);
+            description, collection.palette_attributes,
+            description_directory,
+            description.patches.empty()
+                ? std::string_view{}
+                : std::string_view{description.patches.front().name});
         if (!output.runtime.lowering_complete()) {
             throw std::runtime_error(
                 "Classic collection description '" + description.name +
@@ -389,7 +527,7 @@ build_xgen_classic_collection_execution_plan(
         }
         output.roots = build_xgen_classic_root_plan(
             description, output.surface,
-            resolved_descriptions_root / description.name);
+            description_directory);
         if (output.roots.influence_offsets.empty()) {
             throw std::runtime_error(
                 "Classic collection description '" + description.name +
@@ -400,8 +538,19 @@ build_xgen_classic_collection_execution_plan(
                 "Classic collection description '" + description.name +
                 "' has no patch");
         }
+        output.baked_noise_offsets.resize(output.runtime.noises.size());
+        for (std::size_t module = 0u;
+             module < output.runtime.noises.size(); ++module) {
+            if (output.runtime.noises[module].baked) {
+                output.baked_noise_offsets[module] =
+                    load_xgen_classic_baked_noise_offsets(
+                        output.runtime.noises[module], description.name,
+                        description.patches.front().name, output.roots,
+                        cvs);
+            }
+        }
         output.runtime_inputs = build_xgen_classic_runtime_input_data(
-            output.runtime, resolved_descriptions_root / description.name,
+            output.runtime, description_directory,
             description.patches.front().name, output.roots,
             context);
         output.clumps = build_xgen_classic_clump_runtime_data_parallel(
@@ -485,8 +634,14 @@ build_xgen_classic_collection_motion_execution_plan(
         ClassicCollectionMotionExecutionDescription output{};
         output.name = description.name;
         const auto runtime_begin = HostPlanClock::now();
+        const std::filesystem::path description_directory =
+            resolved_descriptions_root / description.name;
         output.runtime = compile_xgen_classic_float_runtime_plan(
-            description, collection.palette_attributes);
+            description, collection.palette_attributes,
+            description_directory,
+            description.patches.empty()
+                ? std::string_view{}
+                : std::string_view{description.patches.front().name});
         host_plan_profile(profile, description.name, "runtime_compile",
                           runtime_begin, profile_file);
         if (!output.runtime.lowering_complete()) {
@@ -566,6 +721,17 @@ build_xgen_classic_collection_motion_execution_plan(
             throw std::runtime_error(
                 "Classic collection description '" + description.name +
                 "' has invalid guide associations");
+        }
+        output.baked_noise_offsets.resize(output.runtime.noises.size());
+        for (std::size_t module = 0u;
+             module < output.runtime.noises.size(); ++module) {
+            if (output.runtime.noises[module].baked) {
+                output.baked_noise_offsets[module] =
+                    load_xgen_classic_baked_noise_offsets(
+                        output.runtime.noises[module], description.name,
+                        description.patches.front().name, reference_roots,
+                        cvs);
+            }
         }
         const ClassicRootDeformationTopology deformation_topology =
             reference_roots.roots.empty()
