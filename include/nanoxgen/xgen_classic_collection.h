@@ -41,7 +41,16 @@ struct ClassicCollectionExecutionDescription {
     ClassicRuntimeInputData runtime_inputs;
     std::vector<ClassicClumpRuntimeData> clumps;
     std::vector<Vec3> rebuilt_guides;
+    // Module-indexed, row-major [strand][CV] offsets in XGen micro space.
+    std::vector<std::vector<Vec3>> baked_noise_offsets;
 };
+
+[[nodiscard]] std::vector<Vec3> load_xgen_classic_baked_noise_offsets(
+    const ClassicFloatNoiseModule &noise,
+    std::string_view description,
+    std::string_view patch,
+    const ClassicRootPlan &roots,
+    std::uint32_t cvs_per_strand);
 
 // Backend-neutral host plan built from one Classic collection main file.
 // Render-patch geometry and the description data root are explicit because a
@@ -97,6 +106,8 @@ struct ClassicCollectionMotionExecutionDescription {
     ClassicFloatRuntimePlan runtime;
     ClassicMotionRootTopology root_topology;
     ClassicRuntimeInputData runtime_inputs;
+    // Static baked CV offsets are shared by every motion sample.
+    std::vector<std::vector<Vec3>> baked_noise_offsets;
     std::vector<ClassicCollectionMotionSampleDescription> samples;
 };
 

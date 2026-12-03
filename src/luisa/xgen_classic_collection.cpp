@@ -34,6 +34,8 @@ using WidthShader = Shader1D<
 using NoiseShader = Shader1D<
     Buffer<float4>, Buffer<float4>, ByteBuffer, Buffer<uint>, Buffer<float>,
     Buffer<float3>, Buffer<float3>, Buffer<float4>, float>;
+using BakedNoiseShader = Shader1D<
+    Buffer<float4>, Buffer<float4>, ByteBuffer, Buffer<float3>, Buffer<float3>>;
 using CutShader = PrimitiveShader;
 using ClumpShader = Shader1D<
     Buffer<float4>, Buffer<float4>, ByteBuffer, Buffer<uint>, Buffer<float>,
@@ -57,6 +59,7 @@ struct ClassicCollectionPipeline::Impl {
         std::uint32_t cvs_per_strand{};
         std::vector<ClassicFloatEffect> effects;
         std::vector<std::optional<NoiseShader>> noises;
+        std::vector<std::optional<BakedNoiseShader>> baked_noises;
         std::vector<std::optional<CutShader>> cuts;
         std::vector<std::optional<ClumpShader>> clumps;
         std::optional<BaseShader> base;
@@ -172,27 +175,49 @@ void ClassicCollectionPipeline::encode(
                     resources.frame))
                 .dispatch(strand_count);
         } else if (effect.type == ClassicFloatEffectType::Noise) {
-            if (effect.module_index >= pipeline.noises.size() ||
-                !pipeline.noises[effect.module_index]) {
+            if (effect.module_index >= pipeline.noises.size()) {
                 throw std::logic_error(
                     "Classic collection noise shader is missing");
             }
-            const NoiseShader &shader =
-                *pipeline.noises[effect.module_index];
-            stream << (source_is_b
-                ? shader(
-                    resources.points_b, resources.points_a, resources.roots,
-                    resources.root_runtime, resources.runtime_inputs,
-                    resources.surface_tangents,
-                    resources.noise_domain_positions, resources.states,
-                    resources.frame)
-                : shader(
-                    resources.points_a, resources.points_b, resources.roots,
-                    resources.root_runtime, resources.runtime_inputs,
-                    resources.surface_tangents,
-                    resources.noise_domain_positions, resources.states,
-                    resources.frame))
-                .dispatch(strand_count);
+            if (pipeline.baked_noises[effect.module_index]) {
+                if (resources.baked_noise_offsets.size() !=
+                    pipeline.noises.size()) {
+                    throw std::invalid_argument(
+                        "Classic baked noise buffers are inconsistent");
+                }
+                const BakedNoiseShader &shader =
+                    *pipeline.baked_noises[effect.module_index];
+                stream << (source_is_b
+                    ? shader(
+                        resources.points_b, resources.points_a,
+                        resources.roots, resources.surface_tangents,
+                        resources.baked_noise_offsets[effect.module_index])
+                    : shader(
+                        resources.points_a, resources.points_b,
+                        resources.roots, resources.surface_tangents,
+                        resources.baked_noise_offsets[effect.module_index]))
+                    .dispatch(strand_count);
+            } else if (pipeline.noises[effect.module_index]) {
+                const NoiseShader &shader =
+                    *pipeline.noises[effect.module_index];
+                stream << (source_is_b
+                    ? shader(
+                        resources.points_b, resources.points_a,
+                        resources.roots, resources.root_runtime,
+                        resources.runtime_inputs, resources.surface_tangents,
+                        resources.noise_domain_positions, resources.states,
+                        resources.frame)
+                    : shader(
+                        resources.points_a, resources.points_b,
+                        resources.roots, resources.root_runtime,
+                        resources.runtime_inputs, resources.surface_tangents,
+                        resources.noise_domain_positions, resources.states,
+                        resources.frame))
+                    .dispatch(strand_count);
+            } else {
+                throw std::logic_error(
+                    "Classic collection noise shader is missing");
+            }
         } else {
             if (effect.module_index >= pipeline.cuts.size() ||
                 !pipeline.cuts[effect.module_index]) {
@@ -329,6 +354,7 @@ ClassicCollectionPipeline compile_classic_collection(
         output.cvs_per_strand = input.cvs_per_strand;
         output.effects = input.runtime->effects;
         output.noises.resize(input.runtime->noises.size());
+        output.baked_noises.resize(input.runtime->noises.size());
         output.cuts.resize(input.runtime->cuts.size());
         output.clumps.resize(input.runtime->clumps.size());
     }
@@ -405,13 +431,27 @@ ClassicCollectionPipeline compile_classic_collection(
                 auto &slot = output.noises.at(effect.module_index);
                 if (!scheduled_noises.at(effect.module_index)) {
                     scheduled_noises[effect.module_index] = true;
-                    launch(
-                        output.name,
-                        "noise[" + std::to_string(effect.module_index) + "]",
-                        make_classic_runtime_noise_kernel(
-                            runtime, runtime.noises.at(effect.module_index),
-                            input.cvs_per_strand),
-                        slot);
+                    const ClassicFloatNoiseModule &noise =
+                        runtime.noises.at(effect.module_index);
+                    if (noise.baked) {
+                        auto &baked_slot =
+                            output.baked_noises.at(effect.module_index);
+                        launch(
+                            output.name,
+                            "noise_baked[" +
+                                std::to_string(effect.module_index) + "]",
+                            make_classic_runtime_baked_noise_kernel(
+                                input.cvs_per_strand),
+                            baked_slot);
+                    } else {
+                        launch(
+                            output.name,
+                            "noise[" +
+                                std::to_string(effect.module_index) + "]",
+                            make_classic_runtime_noise_kernel(
+                                runtime, noise, input.cvs_per_strand),
+                            slot);
+                    }
                 }
             } else if (effect.type == ClassicFloatEffectType::Cut) {
                 auto &slot = output.cuts.at(effect.module_index);

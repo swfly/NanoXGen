@@ -1018,6 +1018,64 @@ ClassicRuntimeNoiseKernel make_classic_runtime_noise_kernel(
     }};
 }
 
+ClassicRuntimeBakedNoiseKernel make_classic_runtime_baked_noise_kernel(
+    std::uint32_t cvs_per_strand) {
+    if (cvs_per_strand < 2u) {
+        throw std::invalid_argument(
+            "Classic Luisa baked Noise requires at least two CVs");
+    }
+    return Kernel1D{[=](
+                        BufferFloat4 source, BufferFloat4 destination,
+                        ByteBufferVar roots,
+                        BufferFloat3 surface_tangents,
+                        BufferFloat3 baked_offsets) noexcept {
+        set_block_size(128u, 1u, 1u);
+        const UInt strand = dispatch_id().x;
+        const UInt first = strand * cvs_per_strand;
+        const UInt root_offset =
+            strand * static_cast<uint>(sizeof(RootSample));
+        const Float3 surface_normal = packed_io::read_packed_float3(
+            roots,
+            root_offset + static_cast<uint>(offsetof(RootSample, normal)));
+        const Float3 normalized_surface_normal = xgen_frame_normalize(
+            surface_normal, make_float3(0.0f, 1.0f, 0.0f));
+        const Float3 fallback_axis = ite(
+            (normalized_surface_normal.z > -0.999f) &
+                (normalized_surface_normal.z < 0.999f),
+            make_float3(0.0f, 0.0f, 1.0f),
+            make_float3(0.0f, 1.0f, 0.0f));
+        const Float3 fallback_tangent = xgen_frame_normalize(
+            cross(normalized_surface_normal, fallback_axis),
+            make_float3(1.0f, 0.0f, 0.0f));
+        Float3 transported_normal = xgen_frame_normalize(
+            surface_tangents.read(strand), fallback_tangent);
+        Float3 prior_tangent = normalized_surface_normal;
+        $for (cv, 0u, cvs_per_strand) {
+            const Float4 current = source.read(first + cv);
+            Float3 next_tangent = prior_tangent;
+            $if (cv + 1u < cvs_per_strand) {
+                next_tangent = xgen_frame_normalize(
+                    source.read(first + cv + 1u).xyz() - current.xyz(),
+                    prior_tangent);
+            };
+            transported_normal = transport_xgen_frame(
+                transported_normal, prior_tangent, next_tangent);
+            const Float3 normal = transported_normal;
+            const Float3 binormal = xgen_frame_normalize(
+                cross(normal, next_tangent), make_float3(0.0f));
+            const Float3 tangent = cross(binormal, normal);
+            const Float3 local = baked_offsets.read(first + cv);
+            const Float3 displaced = current.xyz() + normal * local.x +
+                binormal * local.y + tangent * local.z;
+            const Float3 position = ite(
+                cv == 0u, current.xyz(), displaced);
+            destination.write(
+                first + cv, make_float4(position, current.w));
+            prior_tangent = next_tangent;
+        };
+    }};
+}
+
 ClassicRuntimeWidthKernel make_classic_runtime_width_kernel(
     const ClassicFloatRuntimePlan &plan,
     std::uint32_t cvs_per_strand,

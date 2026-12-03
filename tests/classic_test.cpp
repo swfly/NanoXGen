@@ -773,6 +773,39 @@ void test_xpd3_reader() {
     throw std::runtime_error("truncated XPD payload was accepted");
 }
 
+void test_baked_noise_runtime_plan() {
+    ClassicDescription description{};
+    description.name = "bakedNoise";
+    description.objects.push_back({"SplinePrimitive", {
+        {"fxCVCount", "3", 1u}}, 1u});
+    description.objects.push_back({"NoiseFXModule", {
+        {"name", "Noise1", 2u},
+        {"mode", "1", 3u},
+        {"bakeDir", "cache", 4u}}, 2u});
+    const ClassicFloatRuntimePlan plan =
+        compile_xgen_classic_float_runtime_plan(
+            description, {}, "project/description", "patch");
+    require(plan.lowering_complete(),
+            "baked NoiseFX unexpectedly needs fallback");
+    require(plan.noises.size() == 1u && plan.noises.front().baked &&
+                plan.noises.front().name == "Noise1" &&
+                plan.noises.front().mode == 1u &&
+                plan.noises.front().baked_file ==
+                    std::filesystem::path{
+                        "project/description/cache/patch.xpd"},
+            "baked NoiseFX did not bind its patch XPD path");
+    require(plan.effects.size() == 1u &&
+                plan.effects.front().type == ClassicFloatEffectType::Noise,
+            "baked NoiseFX was omitted from modifier order");
+
+    description.objects.back().attributes[1].value = "2";
+    const ClassicFloatRuntimePlan unknown_mode =
+        compile_xgen_classic_float_runtime_plan(
+            description, {}, "project/description", "patch");
+    require(!unknown_mode.lowering_complete(),
+            "unsupported NoiseFX mode did not request fallback");
+}
+
 } // namespace
 
 int main() try {
@@ -785,6 +818,7 @@ int main() try {
     test_float_runtime_parallel_strands();
     test_float_runtime_spline_length_binding();
     test_float_runtime_clump();
+    test_baked_noise_runtime_plan();
     test_xpd3_reader();
     std::cout << "Classic XGen parser tests passed\n";
     return 0;
