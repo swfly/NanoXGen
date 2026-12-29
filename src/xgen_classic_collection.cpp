@@ -243,12 +243,10 @@ std::vector<Vec3> load_baked_noise_offsets(
     }
     std::vector<Vec3> offsets(roots.roots.size() * cvs_per_strand);
     for (std::size_t strand = 0u; strand < roots.roots.size(); ++strand) {
-        if (roots.primitive_ids[strand] ==
-            std::numeric_limits<std::uint32_t>::max()) {
-            fail("root primitive ID cannot be represented by XPD");
+        const std::uint32_t xpd_primitive_id = roots.primitive_ids[strand];
+        if (xpd_primitive_id == 0u) {
+            fail("root primitive ID must be one-based for XPD");
         }
-        const std::uint32_t xpd_primitive_id =
-            roots.primitive_ids[strand] + 1u;
         const auto found = records.find(baked_noise_key(
             roots.roots[strand].surface_face_id, xpd_primitive_id));
         if (found == records.end()) {

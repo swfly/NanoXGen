@@ -870,7 +870,7 @@ void test_baked_noise_xpd_binding() {
         noise.baked_file = cache_path;
         nanoxgen::ClassicRootPlan roots{};
         roots.patch_names = {"patch"};
-        roots.primitive_ids = {0u};
+        roots.primitive_ids = {1u};
         roots.roots.resize(1u);
         roots.roots.front().surface_face_id = 7u;
         const std::vector<nanoxgen::Vec3> offsets =
@@ -887,7 +887,7 @@ void test_baked_noise_xpd_binding() {
                     offsets[2].z == 0.6f,
                 "baked NoiseFX CV offsets were not decoded");
 
-        roots.primitive_ids.front() = 1u;
+        roots.primitive_ids.front() = 2u;
         bool missing_record_rejected = false;
         try {
             (void)nanoxgen::load_xgen_classic_baked_noise_offsets(
@@ -899,6 +899,19 @@ void test_baked_noise_xpd_binding() {
         }
         require(missing_record_rejected,
                 "missing baked NoiseFX primitive did not request fallback");
+
+        roots.primitive_ids.front() = 0u;
+        bool zero_id_rejected = false;
+        try {
+            (void)nanoxgen::load_xgen_classic_baked_noise_offsets(
+                noise, "description", "patch", roots, 3u);
+        } catch (const std::runtime_error &error) {
+            zero_id_rejected =
+                std::string{error.what()}.find("needs fallback") !=
+                std::string::npos;
+        }
+        require(zero_id_rejected,
+                "zero-based primitive ID did not request fallback");
     } catch (...) {
         cleanup();
         throw;
