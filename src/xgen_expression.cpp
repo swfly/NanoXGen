@@ -501,6 +501,20 @@ private:
                 found != _locals.end()) {
                 return found->second;
             }
+            // XGen SeExpr permits built-in external scalar variables without a leading '$'.
+            if (name.text == "id" || name.text == "cLength" ||
+                name.text == "cWidth" || name.text == "frame") {
+                auto found = std::find(
+                    _program.inputs.begin(), _program.inputs.end(), name.text);
+                std::uint32_t index{};
+                if (found == _program.inputs.end()) {
+                    _program.inputs.emplace_back(name.text);
+                    index = static_cast<std::uint32_t>(_program.inputs.size() - 1u);
+                } else {
+                    index = static_cast<std::uint32_t>(found - _program.inputs.begin());
+                }
+                return emit(XgenScalarOp::input, {}, 0.0, index);
+            }
             syntax_error(name.offset, "bare identifier is unsupported: " + name.text);
         }
         if (name.text == "rampUI") { return ramp(name); }

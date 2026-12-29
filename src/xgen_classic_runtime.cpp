@@ -775,50 +775,56 @@ float cut_from_tip_and_rebuild(std::span<PackedCurvePoint> points,
 // CutFX amount, the clump guide limits the retained distance measured forward
 // from the root. Autodesk searches the same fixed 2*N+4 spline samples used by
 // SgCurve::length and then rebuilds the original CV count on [0, cutParam].
+void cut_to_length_and_rebuild_points(std::span<const Vec3> source,
+                                      float target_length,
+                                      std::vector<Vec3> &resampled) {
+    resampled.resize(source.size());
+    if (target_length <= 1.0e-10f) {
+        std::fill(resampled.begin(), resampled.end(), source.front());
+        return;
+    }
+    const std::uint32_t interval_count =
+        static_cast<std::uint32_t>(source.size()) * 2u + 4u;
+    const float step = 1.0f / static_cast<float>(interval_count);
+    float previous_parameter = 0.0f;
+    Vec3 previous = source.front();
+    float accumulated = 0.0f;
+    float cut_parameter = 1.0f;
+    for (std::uint32_t sample = 1u; sample <= interval_count; ++sample) {
+        const float parameter = sample == interval_count
+            ? 1.0f : step * static_cast<float>(sample);
+        const Vec3 current = sample == interval_count
+            ? source.back() : xgen_curve_eval(source, parameter);
+        const float segment_length =
+            std::sqrt(length_squared(current - previous));
+        accumulated += segment_length;
+        if (accumulated >= target_length && segment_length > 0.0f) {
+            cut_parameter = parameter -
+                ((accumulated - target_length) / segment_length) *
+                    (parameter - previous_parameter);
+            break;
+        }
+        previous_parameter = parameter;
+        previous = current;
+    }
+    const float rebuild_step = cut_parameter /
+        static_cast<float>(source.size() - 1u);
+    resampled.front() = source.front();
+    for (std::size_t index = 1u; index < source.size(); ++index) {
+        resampled[index] = xgen_curve_eval(
+            source, rebuild_step * static_cast<float>(index));
+    }
+}
+
 void cut_to_length_and_rebuild(std::span<PackedCurvePoint> points,
                                float target_length,
                                std::vector<Vec3> &source,
                                std::vector<Vec3> &resampled) {
     source.resize(points.size());
-    resampled.resize(points.size());
     for (std::size_t index = 0u; index < points.size(); ++index) {
         source[index] = {points[index].x, points[index].y, points[index].z};
     }
-    if (target_length <= 1.0e-10f) {
-        std::fill(resampled.begin(), resampled.end(), source.front());
-    } else {
-        const std::uint32_t interval_count =
-            static_cast<std::uint32_t>(points.size()) * 2u + 4u;
-        const float step = 1.0f / static_cast<float>(interval_count);
-        float previous_parameter = 0.0f;
-        Vec3 previous = source.front();
-        float accumulated = 0.0f;
-        float cut_parameter = 1.0f;
-        for (std::uint32_t sample = 1u; sample <= interval_count; ++sample) {
-            const float parameter = sample == interval_count
-                ? 1.0f : step * static_cast<float>(sample);
-            const Vec3 current = sample == interval_count
-                ? source.back() : xgen_curve_eval(source, parameter);
-            const float segment_length =
-                std::sqrt(length_squared(current - previous));
-            accumulated += segment_length;
-            if (accumulated >= target_length && segment_length > 0.0f) {
-                cut_parameter = parameter -
-                    ((accumulated - target_length) / segment_length) *
-                        (parameter - previous_parameter);
-                break;
-            }
-            previous_parameter = parameter;
-            previous = current;
-        }
-        const float rebuild_step = cut_parameter /
-            static_cast<float>(points.size() - 1u);
-        resampled.front() = source.front();
-        for (std::size_t index = 1u; index < points.size(); ++index) {
-            resampled[index] = xgen_curve_eval(
-                source, rebuild_step * static_cast<float>(index));
-        }
-    }
+    cut_to_length_and_rebuild_points(source, target_length, resampled);
     for (std::size_t index = 0u; index < points.size(); ++index) {
         points[index].x = resampled[index].x;
         points[index].y = resampled[index].y;
@@ -1386,7 +1392,7 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
         if (object.type == "ClumpingFXModule") {
             const std::string name = object_name(object);
             const std::string_view unsupported_zero_attributes[]{
-                "clumpVariance", "cut", "copy", "copyVariance", "curl",
+                "clumpVariance", "copy", "copyVariance", "curl",
                 "offset", "flatness", "frame"};
             std::string unsupported;
             for (const std::string_view attribute :
@@ -1396,13 +1402,10 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
                     unsupported += attribute;
                 }
             }
-            const std::uint32_t use_control_maps = parse_uint_attribute(
+            const bool use_control_maps = parse_bool_attribute(
                 find_classic_attribute(object.attributes, "useControlMaps"),
-                0u, "ClumpingFXModule useControlMaps");
-            if (use_control_maps > 1u) {
-                throw std::runtime_error(
-                    "ClumpingFXModule useControlMaps must be zero or one");
-            }
+                false, "ClumpingFXModule useControlMaps",
+                result.fallback_reasons);
             const bool volumize = parse_bool_attribute(
                 find_classic_attribute(object.attributes, "clumpVolumize"),
                 false, "ClumpingFXModule clumpVolumize",
@@ -1414,6 +1417,13 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
                 continue;
             }
             try {
+                const ClassicAttribute default_cut{"cut", "0", object.source_line};
+                const ClassicAttribute *cut_attr =
+                    find_classic_attribute(object.attributes, "cut");
+                const ClassicAttribute &effective_cut =
+                    (cut_attr != nullptr && !cut_attr->value.empty())
+                        ? *cut_attr
+                        : default_cut;
                 ClassicFloatClumpModule clump{
                     name,
                     compile_bound(
@@ -1422,6 +1432,7 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
                         object, required_attribute(object, "clump")),
                     compile_bound(
                         object, required_attribute(object, "clumpScale")),
+                    compile_bound(object, effective_cut),
                     compile_bound(
                         object, required_attribute(object, "noise")),
                     compile_bound(
@@ -1431,12 +1442,13 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
                     compile_bound(
                         object, required_attribute(object, "noiseCorrelation")),
                     volumize,
-                    use_control_maps != 0u};
+                    use_control_maps};
                 bool valid = true;
                 valid &= validate_inputs(clump.mask, result.fallback_reasons);
                 valid &= validate_inputs(clump.clump, result.fallback_reasons);
                 valid &= validate_inputs(
                     clump.clump_scale, result.fallback_reasons);
+                valid &= validate_inputs(clump.cut, result.fallback_reasons);
                 valid &= validate_inputs(clump.noise, result.fallback_reasons);
                 valid &= validate_inputs(
                     clump.noise_scale, result.fallback_reasons);
@@ -1523,8 +1535,8 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
     }
     for (const ClassicFloatClumpModule &clump : result.clumps) {
         const ClassicFloatRuntimeExpression *expressions[]{
-            &clump.mask, &clump.clump, &clump.clump_scale, &clump.noise,
-            &clump.noise_scale, &clump.noise_frequency,
+            &clump.mask, &clump.clump, &clump.clump_scale, &clump.cut,
+            &clump.noise, &clump.noise_scale, &clump.noise_frequency,
             &clump.noise_correlation};
         for (const auto *expression : expressions) {
             needs_stray |= expression_uses_stray(*expression);
@@ -1595,8 +1607,8 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
     }
     for (const ClassicFloatClumpModule &clump : result.clumps) {
         const ClassicFloatRuntimeExpression *expressions[]{
-            &clump.mask, &clump.clump, &clump.clump_scale, &clump.noise,
-            &clump.noise_scale, &clump.noise_frequency,
+            &clump.mask, &clump.clump, &clump.clump_scale, &clump.cut,
+            &clump.noise, &clump.noise_scale, &clump.noise_frequency,
             &clump.noise_correlation};
         for (const auto *expression : expressions) {
             result.frame_varying |= expression_uses_frame(*expression);
@@ -1815,8 +1827,8 @@ void apply_xgen_classic_float_runtime_plan_cpu(
     }
     for (const ClassicFloatClumpModule &clump : plan.clumps) {
         const ClassicFloatRuntimeExpression *expressions[] = {
-            &clump.mask, &clump.clump, &clump.clump_scale, &clump.noise,
-            &clump.noise_scale, &clump.noise_frequency,
+            &clump.mask, &clump.clump, &clump.clump_scale, &clump.cut,
+            &clump.noise, &clump.noise_scale, &clump.noise_frequency,
             &clump.noise_correlation};
         for (const ClassicFloatRuntimeExpression *expression : expressions) {
             scratch_size = std::max(
@@ -1826,6 +1838,7 @@ void apply_xgen_classic_float_runtime_plan_cpu(
     const auto apply_range = [&](std::uint32_t begin, std::uint32_t end) {
         std::vector<Vec3> cut_source;
         std::vector<Vec3> resampled;
+        std::vector<Vec3> cut_guide_axis;
         std::vector<Vec3> clump_noise_axis;
         std::vector<float> scratch(scratch_size);
         const auto evaluate = [&](
@@ -1971,6 +1984,26 @@ void apply_xgen_classic_float_runtime_plan_cpu(
                         guide_context.pref_noise_values = guide_row.subspan(
                             ptex_count + custom_count, pref_noise_count);
                     }
+                    const float guide_length =
+                        data.guide_spline_lengths[guide_index];
+                    guide_context.c_length = guide_length;
+                    guide_context.t = 0.0f;
+                    guide_context.random_prefix =
+                        data.guide_random_prefixes[guide_index];
+                    guide_context.has_random_prefix = true;
+                    if (plan.stray_percentage) {
+                        guide_context.stray_percentage = evaluate(
+                            *plan.stray_percentage, guide_context);
+                    }
+                    const float raw_cut = evaluate(clump.cut, guide_context);
+                    if (!std::isfinite(raw_cut)) {
+                        throw std::runtime_error(
+                            "Classic ClumpingFX cut is non-finite");
+                    }
+                    const float cut_amount = std::max(raw_cut, 0.0f) * mask;
+                    if (cut_amount > guide_length) { continue; }
+                    const float target_length =
+                        std::max(guide_length - cut_amount, 0.0f);
                     build_clump_noise_axis(
                         render_axis, source_axis, plan, clump, guide_context,
                         data.guide_reference_positions.empty()
@@ -1980,14 +2013,18 @@ void apply_xgen_classic_float_runtime_plan_cpu(
                         data.guide_tangents[guide_index],
                         data.guide_random_prefixes[guide_index], mask, scratch,
                         clump_noise_axis);
-                    const float guide_length =
-                        data.guide_spline_lengths[guide_index];
                     // Clumping always rebuilds an affected curve, even when
                     // the guide is longer and the retained parameter is 1.
                     // That spline-to-CV resampling is observable in Autodesk
                     // output and is not equivalent to leaving the CVs alone.
                     cut_to_length_and_rebuild(
-                        points, guide_length, cut_source, resampled);
+                        points, target_length, cut_source, resampled);
+                    std::span<const Vec3> goal_axis = render_axis;
+                    if (cut_amount > 1.0e-10f) {
+                        cut_to_length_and_rebuild_points(
+                            render_axis, target_length, cut_guide_axis);
+                        goal_axis = cut_guide_axis;
+                    }
                     context.c_length = curve_spline_length(points);
                     guide_context.c_length = guide_length;
                     guide_context.t = 0.0f;
@@ -2009,9 +2046,9 @@ void apply_xgen_classic_float_runtime_plan_cpu(
                                 "Classic ClumpingFX scale is non-finite");
                         }
                         const Vec3 goal = local_guide
-                            ? render_axis[cv] +
+                            ? goal_axis[cv] +
                                 (guide_root - coordinate_origin)
-                            : render_axis[cv] - coordinate_origin;
+                            : goal_axis[cv] - coordinate_origin;
                         const Vec3 current{
                             points[cv].x, points[cv].y, points[cv].z};
                         const float full_clump =

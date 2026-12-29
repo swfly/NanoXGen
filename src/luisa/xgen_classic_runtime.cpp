@@ -755,8 +755,22 @@ ClassicRuntimeClumpKernel make_classic_runtime_clump_kernel(
         // guide_axes contains XGen's cutFromTip(0)-rebuilt render guide.
         // Clump length still comes from the source guide spline and is packed
         // into the reference-position frame record by the host.
-        const Float target_length =
+        const Float guide_length =
             guide_frames.read(frame_first + 2u).w;
+        const ClassicFloatRuntimeLuisaContext guide_amount_context{
+            guide_context.id, guide_context.u, guide_context.v,
+            guide_context.face_seed, guide_length, guide_context.c_width,
+            0.0f, guide_context.frame, guide_context.random_prefix, true,
+            guide_context.ptex_values, guide_context.ptex_offset,
+            guide_context.ptex_stride, guide_context.custom_count,
+            guide_context.pref_noise_count,
+            guide_context.stray_percentage};
+        const Float raw_cut = lower_classic_runtime_expression(
+            clump.cut, guide_amount_context);
+        const Float cut_amount = max(raw_cut, 0.0f) * mask;
+        const Bool cut_active = active & (cut_amount <= guide_length);
+        const Float target_length = max(guide_length - cut_amount, 0.0f);
+
         const std::uint32_t interval_count = 2u * cvs_per_strand + 4u;
         const float search_step = 1.0f / static_cast<float>(interval_count);
         Float cut_parameter = ite(target_length <= 1.0e-10f, 0.0f, 1.0f);
@@ -800,16 +814,58 @@ ClassicRuntimeClumpKernel make_classic_runtime_clump_kernel(
             rebuilt.write(cv, xgen_curve_eval(
                 source, first, parameter, cvs_per_strand));
         };
+
+        // Cut the clump guide itself to target_length when cut_amount > 0,
+        // matching Autodesk XgClumpingFXModule.
+        const Bool has_cut = cut_amount > 1.0e-10f;
+        Float guide_cut_parameter = ite(target_length <= 1.0e-10f, 0.0f, 1.0f);
+        Float guide_prev_param{0.0f};
+        Float3 guide_prev = guide_axes.read(guide_first).xyz();
+        Float guide_accum{0.0f};
+        Bool guide_done = !has_cut | (target_length <= 1.0e-10f);
+        $for (sample, 1u, interval_count + 1u) {
+            const Bool at_end = sample == interval_count;
+            const Float parameter = ite(
+                at_end, 1.0f, search_step * cast<float>(sample));
+            const Float3 current = ite(
+                at_end,
+                guide_axes.read(guide_first + cvs_per_strand - 1u).xyz(),
+                xgen_curve_eval(
+                    guide_axes, guide_first, parameter, cvs_per_strand));
+            const Float segment_length = sqrt(dot(
+                current - guide_prev, current - guide_prev));
+            const Float next_accumulated = guide_accum + segment_length;
+            const Bool hit = !guide_done &
+                (next_accumulated >= target_length) &
+                (segment_length > 0.0f);
+            guide_cut_parameter = ite(
+                hit,
+                parameter - ((next_accumulated - target_length) /
+                    segment_length) *
+                    (parameter - guide_prev_param),
+                guide_cut_parameter);
+            const Bool was_done = guide_done;
+            guide_done = guide_done | hit;
+            guide_accum = ite(was_done, guide_accum, next_accumulated);
+            guide_prev_param = ite(was_done, guide_prev_param, parameter);
+            guide_prev = ite(was_done, guide_prev, current);
+        };
+        Local<float3> cut_guide{cvs_per_strand};
+        $for (cv, 0u, cvs_per_strand) {
+            const Float3 uncut_cv = guide_axes.read(guide_first + cv).xyz();
+            const Float parameter = guide_cut_parameter *
+                (cast<float>(cv) /
+                 static_cast<float>(cvs_per_strand - 1u));
+            const Float3 cut_cv = ite(
+                target_length <= 1.0e-10f,
+                guide_axes.read(guide_first).xyz(),
+                xgen_curve_eval(
+                    guide_axes, guide_first, parameter, cvs_per_strand));
+            cut_guide.write(cv, ite(has_cut, cut_cv, uncut_cv));
+        };
+
         const Float rebuilt_length = xgen_curve_length(
             rebuilt, cvs_per_strand);
-        const ClassicFloatRuntimeLuisaContext guide_amount_context{
-            guide_context.id, guide_context.u, guide_context.v,
-            guide_context.face_seed, target_length, guide_context.c_width,
-            0.0f, guide_context.frame, guide_context.random_prefix, true,
-            guide_context.ptex_values, guide_context.ptex_offset,
-            guide_context.ptex_stride, guide_context.custom_count,
-            guide_context.pref_noise_count,
-            guide_context.stray_percentage};
         const Float amount = clamp(
             lower_classic_runtime_expression(
                 clump.clump, guide_amount_context),
@@ -824,9 +880,9 @@ ClassicRuntimeClumpKernel make_classic_runtime_clump_kernel(
             const Float scale = lower_classic_runtime_expression(
                 clump.clump_scale, cv_context);
             const Float3 goal = root_relative
-                ? guide_axes.read(guide_first + cv).xyz() +
+                ? cut_guide.read(cv) +
                     (guide_world_root - strand_root)
-                : guide_axes.read(guide_first + cv).xyz();
+                : cut_guide.read(cv);
             const Float3 rebuilt_cv = rebuilt.read(cv);
             const Float full_clump =
                 mask * amount * (1.0f - 2.0f * scale);
@@ -855,7 +911,7 @@ ClassicRuntimeClumpKernel make_classic_runtime_clump_kernel(
             // XGen leaves the root CV fixed during ClumpingFX. Besides
             // preserving attachment, this matters when a cached guide root
             // does not coincide with the generated strand root.
-            const Float3 selected = ite(active & (cv != 0u), clumped, current);
+            const Float3 selected = ite(cut_active & (cv != 0u), clumped, current);
             output.write(cv, selected);
             destination.write(first + cv, make_float4(
                 selected, source.read(first + cv).w));
@@ -863,7 +919,7 @@ ClassicRuntimeClumpKernel make_classic_runtime_clump_kernel(
         const Float output_length = xgen_curve_length(
             output, cvs_per_strand);
         states.write(strand, make_float4(
-            ite(live, ite(active, output_length, input_length), -1.0f),
+            ite(live, ite(cut_active, output_length, input_length), -1.0f),
             state.y, state.z, state.w));
     }};
 }

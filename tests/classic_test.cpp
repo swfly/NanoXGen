@@ -705,6 +705,90 @@ void test_float_runtime_clump() {
     require(std::memcmp(curved.points.data(), original.data(),
                         original.size() * sizeof(PackedCurvePoint)) == 0,
             "zero ClumpingFX mask modified curve CVs");
+
+    // ClumpingFXModule.cut oracle parity: cut trims both guide and strand to
+    // target_length = guide_length - mask * max(cut, 0), evaluating cut in guide
+    // context ($cLength = guide_length), and skips clumping if cut_amount > guide_length.
+    {
+        ClassicDescription cut_desc = description;
+        for (ClassicAttribute &attribute : cut_desc.objects[1].attributes) {
+            if (attribute.name == "mask") { attribute.value = "1"; }
+            if (attribute.name == "clump") { attribute.value = "1"; }
+            if (attribute.name == "cut") { attribute.value = "2"; }
+        }
+        const ClassicFloatRuntimePlan cut_plan =
+            compile_xgen_classic_float_runtime_plan(cut_desc);
+        require(cut_plan.lowering_complete() && cut_plan.clumps.size() == 1u,
+                "ClumpingFXModule cut=2 did not lower");
+        PackedGeneratedCurves straight{};
+        straight.strand_count = 1u;
+        straight.cvs_per_strand = 5u;
+        straight.point_counts = {5u};
+        straight.roots.resize(1u);
+        straight.points = {{1.0f, 0.0f, 0.0f, 0.1f},
+                           {1.0f, 2.5f, 0.0f, 0.1f},
+                           {1.0f, 5.0f, 0.0f, 0.1f},
+                           {1.0f, 7.5f, 0.0f, 0.1f},
+                           {1.0f, 10.0f, 0.0f, 0.1f}};
+        ClassicClumpRuntimeData g10{};
+        g10.module_name = "Clumping1";
+        g10.cvs_per_guide = 5u;
+        g10.guide_axes = {{0.0f, 0.0f, 0.0f},
+                          {0.0f, 2.5f, 0.0f},
+                          {0.0f, 5.0f, 0.0f},
+                          {0.0f, 7.5f, 0.0f},
+                          {0.0f, 10.0f, 0.0f}};
+        g10.guide_normals = {{0.0f, 1.0f, 0.0f}};
+        g10.guide_tangents = {{1.0f, 0.0f, 0.0f}};
+        g10.guide_uvs = {{0.25f, 0.5f}};
+        g10.guide_face_ids = {0u};
+        g10.guide_random_prefixes = {0u};
+        g10.strand_guide_indices = {0u};
+        const std::array g10_binding{g10};
+        apply_xgen_classic_float_runtime_plan_cpu(
+            straight, cut_plan, 1.0f, {}, {}, {}, g10_binding);
+        require(std::abs(straight.points.back().y - 8.0f) < 1.0e-3f &&
+                    std::abs(straight.points.back().x - 0.0f) < 1.0e-3f,
+                "ClumpingFX cut=2 did not shorten clumped tip to 8.0");
+
+        // cut = $cLength * 0.25 with mask = 0.5 -> cut_amount = 1.25 -> tip y = 8.75
+        for (ClassicAttribute &attribute : cut_desc.objects[1].attributes) {
+            if (attribute.name == "mask") { attribute.value = "0.5"; }
+            if (attribute.name == "cut") { attribute.value = "$cLength * 0.25"; }
+        }
+        const ClassicFloatRuntimePlan masked_cut_plan =
+            compile_xgen_classic_float_runtime_plan(cut_desc);
+        straight.points = {{1.0f, 0.0f, 0.0f, 0.1f},
+                           {1.0f, 2.5f, 0.0f, 0.1f},
+                           {1.0f, 5.0f, 0.0f, 0.1f},
+                           {1.0f, 7.5f, 0.0f, 0.1f},
+                           {1.0f, 10.0f, 0.0f, 0.1f}};
+        apply_xgen_classic_float_runtime_plan_cpu(
+            straight, masked_cut_plan, 1.0f, {}, {}, {}, g10_binding);
+        require(std::abs(straight.points.back().y - 8.75f) < 1.0e-3f &&
+                    std::abs(straight.points.back().x - 0.5f) < 1.0e-3f,
+                "ClumpingFX masked $cLength*0.25 cut mismatch");
+
+        // cut_amount > guide_length skips clumping and leaves strand untouched
+        for (ClassicAttribute &attribute : cut_desc.objects[1].attributes) {
+            if (attribute.name == "mask") { attribute.value = "1"; }
+            if (attribute.name == "cut") { attribute.value = "20"; }
+        }
+        const ClassicFloatRuntimePlan over_cut_plan =
+            compile_xgen_classic_float_runtime_plan(cut_desc);
+        const std::vector<PackedCurvePoint> orig_straight = {
+            {1.0f, 0.0f, 0.0f, 0.1f},
+            {1.0f, 2.5f, 0.0f, 0.1f},
+            {1.0f, 5.0f, 0.0f, 0.1f},
+            {1.0f, 7.5f, 0.0f, 0.1f},
+            {1.0f, 10.0f, 0.0f, 0.1f}};
+        straight.points = orig_straight;
+        apply_xgen_classic_float_runtime_plan_cpu(
+            straight, over_cut_plan, 1.0f, {}, {}, {}, g10_binding);
+        require(std::memcmp(straight.points.data(), orig_straight.data(),
+                            orig_straight.size() * sizeof(PackedCurvePoint)) == 0,
+                "ClumpingFX cut > guide_length must skip clumping");
+    }
 }
 
 void test_xpd3_reader() {

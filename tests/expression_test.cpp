@@ -105,6 +105,28 @@ void test_comments_operators_and_validation() {
     require_near(evaluate_xgen_scalar_expression(bare_local, {{}}), 1.0,
                  "bare local assignment compatibility mismatch");
 
+    // XGen SeExpr allows built-in scalar variables (id, cLength, cWidth, frame) without '$'.
+    const XgenExpressionProgram bare_id = compile_xgen_scalar_expression(
+        "hash(id) <= 0.5 ? 1.5 : 0.2");
+    const XgenExpressionProgram dollar_id = compile_xgen_scalar_expression(
+        "hash($id) <= 0.5 ? 1.5 : 0.2");
+    require(bare_id.inputs.size() == 1u && bare_id.inputs[0] == "id",
+            "bare id did not bind as external input 'id'");
+    for (int id_val = 0; id_val < 6; ++id_val) {
+        const std::array id_inputs{static_cast<double>(id_val)};
+        require_near(
+            evaluate_xgen_scalar_expression(bare_id, {id_inputs}),
+            evaluate_xgen_scalar_expression(dollar_id, {id_inputs}),
+            "bare id diverged from $id");
+    }
+    const XgenExpressionProgram bare_builtins = compile_xgen_scalar_expression(
+        "cLength * 0.25 + cWidth + frame * 0.0");
+    require(bare_builtins.inputs.size() == 3u, "bare builtin variable binding count mismatch");
+    const std::array builtin_inputs{10.0, 0.5, 24.0};
+    require_near(evaluate_xgen_scalar_expression(bare_builtins, {builtin_inputs}), 3.0,
+                 "bare cLength/cWidth/frame evaluation mismatch");
+    require_fails("unknown_bare_var + 1", "bare identifier is unsupported");
+
     const XgenExpressionProgram methods = compile_xgen_scalar_expression(
         ".25->gamma(2)->contrast(.9)+smoothstep(.5,1,.34)");
     require_near(evaluate_xgen_scalar_expression(methods, {{}}),

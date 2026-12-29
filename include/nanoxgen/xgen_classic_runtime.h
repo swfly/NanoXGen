@@ -48,6 +48,7 @@ struct ClassicFloatClumpModule {
     ClassicFloatRuntimeExpression mask;
     ClassicFloatRuntimeExpression clump;
     ClassicFloatRuntimeExpression clump_scale;
+    ClassicFloatRuntimeExpression cut;
     ClassicFloatRuntimeExpression noise;
     ClassicFloatRuntimeExpression noise_scale;
     ClassicFloatRuntimeExpression noise_frequency;
