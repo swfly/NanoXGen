@@ -152,6 +152,13 @@ std::filesystem::path resolve_guide_cache_path(
         "guides.abc", ".abc");
 }
 
+bool guide_cache_file_available(
+    const std::filesystem::path &cache_path) noexcept {
+    if (cache_path.empty()) { return false; }
+    std::error_code error;
+    return std::filesystem::is_regular_file(cache_path, error) && !error;
+}
+
 std::uint64_t baked_noise_key(
     std::uint32_t face_id, std::uint32_t primitive_id) noexcept {
     return (static_cast<std::uint64_t>(face_id) << 32u) | primitive_id;
@@ -550,16 +557,21 @@ build_xgen_classic_collection_execution_plan(
                 resolve_guide_cache_path(
                     output.runtime,
                     resolved_descriptions_root / description.name);
-            output.deformation_static &=
-                xgen_classic_alembic_guide_cache_is_static(cache_path);
-            if (options.frame_sample) {
-                apply_xgen_classic_alembic_guide_cache(
-                    output.surface, cache_path, *options.frame_sample,
-                    output.runtime.guide_cache_wire_names);
-            } else {
-                apply_xgen_classic_alembic_guide_cache(
-                    output.surface, cache_path,
-                    output.runtime.guide_cache_wire_names);
+            // Match Autodesk XGen: if useCache is enabled but the referenced
+            // guide cache file does not exist on disk, fall back to the
+            // inline .xgen guides instead of aborting the whole collection.
+            if (guide_cache_file_available(cache_path)) {
+                output.deformation_static &=
+                    xgen_classic_alembic_guide_cache_is_static(cache_path);
+                if (options.frame_sample) {
+                    apply_xgen_classic_alembic_guide_cache(
+                        output.surface, cache_path, *options.frame_sample,
+                        output.runtime.guide_cache_wire_names);
+                } else {
+                    apply_xgen_classic_alembic_guide_cache(
+                        output.surface, cache_path,
+                        output.runtime.guide_cache_wire_names);
+                }
             }
         }
         output.roots = build_xgen_classic_root_plan(
@@ -697,6 +709,9 @@ build_xgen_classic_collection_motion_execution_plan(
             resolve_guide_cache_path(
                 output.runtime,
                 resolved_descriptions_root / description.name);
+        const bool has_guide_cache =
+            output.runtime.use_guide_cache &&
+            guide_cache_file_available(guide_cache_path);
         output.samples.resize(sampling.lookup_offsets.size());
         for (std::size_t sample_index = 0u;
              sample_index < output.samples.size(); ++sample_index) {
@@ -717,7 +732,7 @@ build_xgen_classic_collection_motion_execution_plan(
             output.samples.size() > 1u && shared_runtime_frame &&
             xgen_classic_alembic_deformation_is_static(
                 description, archive_path) &&
-            (!output.runtime.use_guide_cache ||
+            (!has_guide_cache ||
              xgen_classic_alembic_guide_cache_is_static(
                  guide_cache_path));
         const auto import_sample = [&](std::size_t sample_index) {
@@ -727,7 +742,7 @@ build_xgen_classic_collection_motion_execution_plan(
                 {sampling.frame, sample.lookup_offset,
                  sampling.frames_per_second,
                  sampling.interpolation});
-            if (output.runtime.use_guide_cache) {
+            if (has_guide_cache) {
                 apply_xgen_classic_alembic_guide_cache(
                     sample.surface, guide_cache_path,
                     {sampling.frame, sample.lookup_offset,
