@@ -870,6 +870,11 @@ ClassicRuntimeClumpKernel make_classic_runtime_clump_kernel(
             lower_classic_runtime_expression(
                 clump.clump, guide_amount_context),
             0.0f, 1.0f);
+        const Float copy_amount = clamp(
+            lower_classic_runtime_expression(
+                clump.copy, guide_amount_context),
+            0.0f, 1.0f);
+        const Float3 strand_origin = source.read(first).xyz();
         Local<float3> output{cvs_per_strand};
         $for (cv, 0u, cvs_per_strand) {
             const Float t = cast<float>(cv) /
@@ -879,14 +884,21 @@ ClassicRuntimeClumpKernel make_classic_runtime_clump_kernel(
                 rebuilt_length, state.y, t);
             const Float scale = lower_classic_runtime_expression(
                 clump.clump_scale, cv_context);
+            const Float copy_scale = lower_classic_runtime_expression(
+                clump.copy_scale, cv_context);
+            const Float3 guide_cv = cut_guide.read(cv);
             const Float3 goal = root_relative
-                ? cut_guide.read(cv) +
-                    (guide_world_root - strand_root)
-                : cut_guide.read(cv);
+                ? guide_cv + (guide_world_root - strand_root)
+                : guide_cv;
+            const Float3 copy_goal =
+                strand_origin + (guide_cv - guide_root);
             const Float3 rebuilt_cv = rebuilt.read(cv);
+            const Float full_copy = mask * copy_amount * copy_scale;
+            const Float3 copied_cv =
+                rebuilt_cv + (copy_goal - rebuilt_cv) * full_copy;
             const Float full_clump =
                 mask * amount * (1.0f - 2.0f * scale);
-            Float3 offset = rebuilt_cv - goal;
+            Float3 offset = copied_cv - goal;
             if (clump.volumize) {
                 const Float3 guide_point = root_relative
                     ? goal + strand_root
@@ -1129,6 +1141,109 @@ ClassicRuntimeBakedNoiseKernel make_classic_runtime_baked_noise_kernel(
                 first + cv, make_float4(position, current.w));
             prior_tangent = next_tangent;
         };
+    }};
+}
+
+ClassicRuntimeCoilKernel make_classic_runtime_coil_kernel(
+    const ClassicFloatRuntimePlan &plan,
+    const ClassicFloatCoilModule &coil,
+    std::uint32_t cvs_per_strand) {
+    if (cvs_per_strand < 2u) {
+        throw std::invalid_argument(
+            "Classic Luisa Coil requires at least two CVs");
+    }
+    return Kernel1D{[=, &plan, &coil](
+                        BufferFloat4 source, BufferFloat4 destination,
+                        ByteBufferVar roots, BufferUInt root_runtime,
+                        BufferFloat ptex_values,
+                        BufferFloat3 surface_tangents,
+                        BufferFloat4 states,
+                        Float frame) noexcept {
+        set_block_size(128u, 1u, 1u);
+        const UInt strand = dispatch_id().x;
+        const UInt first = strand * cvs_per_strand;
+        const UInt root_offset = strand * static_cast<uint>(sizeof(RootSample));
+        const Float3 surface_normal = packed_io::read_packed_float3(
+            roots,
+            root_offset + static_cast<uint>(offsetof(RootSample, normal)));
+        const Float4 state = states.read(strand);
+        const Bool live = state.x >= 0.0f;
+        const Float c_length = xgen_curve_length(
+            source, first, cvs_per_strand);
+        const Float poly_length = polyline_length(
+            source, first, cvs_per_strand);
+        auto context = make_context(
+            plan, strand, roots, root_runtime, &ptex_values, frame,
+            c_length, state.y, 0.0f);
+        const Float mask = clamp(
+            lower_classic_runtime_expression(coil.mask, context), 0.0f, 1.0f);
+        const Float count =
+            lower_classic_runtime_expression(coil.count, context);
+        const Float radius =
+            lower_classic_runtime_expression(coil.radius, context);
+        const Bool active = live & (mask > 0.0f) & (count > 0.0f) &
+                            (radius > 0.0f) & (poly_length > 1.0e-12f);
+        const Float angle_factor =
+            (7.853981633974483f * count * mask) / max(poly_length, 1.0e-12f);
+        const Float3 normalized_surface_normal = xgen_frame_normalize(
+            surface_normal, make_float3(0.0f, 1.0f, 0.0f));
+        const Float3 fallback_axis = ite(
+            (normalized_surface_normal.z > -0.999f) &
+                (normalized_surface_normal.z < 0.999f),
+            make_float3(0.0f, 0.0f, 1.0f),
+            make_float3(0.0f, 1.0f, 0.0f));
+        const Float3 fallback_tangent = xgen_frame_normalize(
+            cross(normalized_surface_normal, fallback_axis),
+            make_float3(1.0f, 0.0f, 0.0f));
+        Float3 transported_normal = xgen_frame_normalize(
+            surface_tangents.read(strand), fallback_tangent);
+        Float3 prior_tangent = normalized_surface_normal;
+        Float3 previous_base = source.read(first).xyz();
+        Float angle{0.0f};
+        Local<float3> output_pts{cvs_per_strand};
+        $for (cv, 0u, cvs_per_strand) {
+            const Float4 src = source.read(first + cv);
+            const Float3 current_base = src.xyz();
+            Float3 next_tangent = prior_tangent;
+            $if (cv + 1u < cvs_per_strand) {
+                next_tangent = xgen_frame_normalize(
+                    source.read(first + cv + 1u).xyz() - current_base,
+                    prior_tangent);
+            };
+            transported_normal = transport_xgen_frame(
+                transported_normal, prior_tangent, next_tangent);
+            const Float3 normal = transported_normal;
+            const Float3 binormal = xgen_frame_normalize(
+                cross(normal, next_tangent), make_float3(0.0f));
+            Float3 displaced = current_base;
+            $if (cv != 0u) {
+                const Float3 seg = current_base - previous_base;
+                const Float seg_len = sqrt(dot(seg, seg));
+                const auto cv_context = make_context(
+                    plan, strand, roots, root_runtime, &ptex_values, frame,
+                    c_length, state.y,
+                    cast<float>(cv) /
+                        static_cast<float>(cvs_per_strand - 1u));
+                const Float count_scale = lower_classic_runtime_expression(
+                    coil.count_scale, cv_context);
+                const Float radius_scale = lower_classic_runtime_expression(
+                    coil.radius_scale, cv_context);
+                angle += seg_len * angle_factor * (2.0f * count_scale - 1.0f);
+                const Float r = radius * radius_scale * mask;
+                displaced = current_base +
+                    (normal * cos(angle) + binormal * sin(angle)) * r;
+            };
+            const Float3 selected = ite(active, displaced, current_base);
+            output_pts.write(cv, selected);
+            destination.write(first + cv, make_float4(selected, src.w));
+            prior_tangent = next_tangent;
+            previous_base = current_base;
+        };
+        const Float output_length = xgen_curve_length(
+            output_pts, cvs_per_strand);
+        states.write(strand, make_float4(
+            ite(live, ite(active, output_length, c_length), -1.0f),
+            state.y, state.z, state.w));
     }};
 }
 

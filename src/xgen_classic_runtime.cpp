@@ -1072,6 +1072,117 @@ void apply_noise(
     }
 }
 
+void apply_coil(
+    std::span<PackedCurvePoint> points,
+    const ClassicFloatCoilModule &coil,
+    ClassicFloatRuntimeContext context,
+    Vec3 surface_normal,
+    Vec3 surface_tangent,
+    std::span<float> scratch) {
+    if (points.size() < 2u) { return; }
+    const auto evaluate = [&](const ClassicFloatRuntimeExpression &expression) {
+        return evaluate_runtime_expression(expression, context, scratch);
+    };
+    context.t = 0.0f;
+    const float raw_mask = evaluate(coil.mask);
+    const float raw_count = evaluate(coil.count);
+    const float raw_radius = evaluate(coil.radius);
+    if (!std::isfinite(raw_mask) || !std::isfinite(raw_count) ||
+        !std::isfinite(raw_radius)) {
+        throw std::runtime_error(
+            "Classic CoilFX produced a non-finite parameter");
+    }
+    const float mask = std::clamp(raw_mask, 0.0f, 1.0f);
+    if (!(mask > 0.0f) || !(raw_count > 0.0f) || !(raw_radius > 0.0f)) {
+        return;
+    }
+    const float poly_length = curve_polyline_length(points);
+    if (!(poly_length > 1.0e-12f)) { return; }
+    constexpr float kCoilRadiansPerCount = 7.853981633974483f; // 2.5 * pi
+    const float angle_factor =
+        (kCoilRadiansPerCount * raw_count * mask) / poly_length;
+    constexpr float frame_min_length_squared = 1.0e-12f;
+    if (!(length_squared(surface_tangent) >= frame_min_length_squared)) {
+        surface_tangent = fallback_surface_u(surface_normal);
+    } else {
+        surface_tangent = normalize(surface_tangent);
+    }
+    Vec3 prior_tangent =
+        length_squared(surface_normal) >= frame_min_length_squared
+        ? normalize(surface_normal)
+        : Vec3{0.0f, 1.0f, 0.0f};
+    Vec3 transported_normal = surface_tangent;
+    Vec3 previous_base{points[0u].x, points[0u].y, points[0u].z};
+    Vec3 current_base = previous_base;
+    Vec3 next_base{points[1u].x, points[1u].y, points[1u].z};
+    float angle = 0.0f;
+    for (std::uint32_t cv = 0u; cv < points.size(); ++cv) {
+        Vec3 next_tangent = prior_tangent;
+        if (cv + 1u < points.size()) {
+            const Vec3 segment = next_base - current_base;
+            if (length_squared(segment) >= frame_min_length_squared) {
+                next_tangent = normalize(segment);
+            }
+        }
+        const Vec3 axis = cross(prior_tangent, next_tangent);
+        const float axis_length_squared = length_squared(axis);
+        const float tangent_dot = std::clamp(
+            dot(prior_tangent, next_tangent), -1.0f, 1.0f);
+        if (axis_length_squared >= frame_min_length_squared) {
+            const Vec3 rotation_axis =
+                axis * (1.0f / std::sqrt(axis_length_squared));
+            const float rot_angle = std::acos(tangent_dot);
+            const float cosine = std::cos(rot_angle);
+            const float sine = std::sin(rot_angle);
+            const Vec3 rotated =
+                transported_normal * cosine +
+                cross(rotation_axis, transported_normal) * sine +
+                rotation_axis *
+                    (dot(rotation_axis, transported_normal) *
+                     (1.0f - cosine));
+            transported_normal =
+                length_squared(rotated) >= frame_min_length_squared
+                ? normalize(rotated)
+                : Vec3{};
+        }
+        const Vec3 normal = transported_normal;
+        Vec3 binormal = cross(normal, next_tangent);
+        if (length_squared(binormal) >= frame_min_length_squared) {
+            binormal = normalize(binormal);
+        } else {
+            binormal = {};
+        }
+        if (cv > 0u) {
+            const float seg_len = std::sqrt(
+                length_squared(current_base - previous_base));
+            context.t = static_cast<float>(cv) /
+                        static_cast<float>(points.size() - 1u);
+            const float count_scale = evaluate(coil.count_scale);
+            const float radius_scale = evaluate(coil.radius_scale);
+            if (!std::isfinite(count_scale) || !std::isfinite(radius_scale)) {
+                throw std::runtime_error(
+                    "Classic CoilFX scale expression is non-finite");
+            }
+            angle += seg_len * angle_factor * (2.0f * count_scale - 1.0f);
+            const float r = raw_radius * radius_scale * mask;
+            const Vec3 displaced = current_base +
+                (normal * std::cos(angle) + binormal * std::sin(angle)) * r;
+            points[cv].x = displaced.x;
+            points[cv].y = displaced.y;
+            points[cv].z = displaced.z;
+        }
+        prior_tangent = next_tangent;
+        previous_base = current_base;
+        if (cv + 1u < points.size()) {
+            current_base = next_base;
+            if (cv + 2u < points.size()) {
+                next_base = {points[cv + 2u].x, points[cv + 2u].y,
+                             points[cv + 2u].z};
+            }
+        }
+    }
+}
+
 void build_clump_noise_axis(
     std::span<const Vec3> axis,
     std::span<const Vec3> distance_axis,
@@ -1392,7 +1503,7 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
         if (object.type == "ClumpingFXModule") {
             const std::string name = object_name(object);
             const std::string_view unsupported_zero_attributes[]{
-                "clumpVariance", "copy", "copyVariance", "curl",
+                "clumpVariance", "copyVariance", "curl",
                 "offset", "flatness", "frame"};
             std::string unsupported;
             for (const std::string_view attribute :
@@ -1417,6 +1528,22 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
                 continue;
             }
             try {
+                const ClassicAttribute default_copy{"copy", "0", object.source_line};
+                const ClassicAttribute *copy_attr =
+                    find_classic_attribute(object.attributes, "copy");
+                const ClassicAttribute &effective_copy =
+                    (copy_attr != nullptr && !copy_attr->value.empty())
+                        ? *copy_attr
+                        : default_copy;
+                const ClassicAttribute default_copy_scale{
+                    "copyScale", "0", object.source_line};
+                const ClassicAttribute *copy_scale_attr =
+                    find_classic_attribute(object.attributes, "copyScale");
+                const ClassicAttribute &effective_copy_scale =
+                    (copy_scale_attr != nullptr &&
+                     !copy_scale_attr->value.empty())
+                        ? *copy_scale_attr
+                        : default_copy_scale;
                 const ClassicAttribute default_cut{"cut", "0", object.source_line};
                 const ClassicAttribute *cut_attr =
                     find_classic_attribute(object.attributes, "cut");
@@ -1432,6 +1559,8 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
                         object, required_attribute(object, "clump")),
                     compile_bound(
                         object, required_attribute(object, "clumpScale")),
+                    compile_bound(object, effective_copy),
+                    compile_bound(object, effective_copy_scale),
                     compile_bound(object, effective_cut),
                     compile_bound(
                         object, required_attribute(object, "noise")),
@@ -1448,6 +1577,9 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
                 valid &= validate_inputs(clump.clump, result.fallback_reasons);
                 valid &= validate_inputs(
                     clump.clump_scale, result.fallback_reasons);
+                valid &= validate_inputs(clump.copy, result.fallback_reasons);
+                valid &= validate_inputs(
+                    clump.copy_scale, result.fallback_reasons);
                 valid &= validate_inputs(clump.cut, result.fallback_reasons);
                 valid &= validate_inputs(clump.noise, result.fallback_reasons);
                 valid &= validate_inputs(
@@ -1466,6 +1598,42 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
             } catch (const std::exception &error) {
                 result.fallback_reasons.push_back(
                     "ClumpingFXModule " + name + ": " + error.what());
+            }
+            continue;
+        }
+        if (object.type == "CoilFXModule") {
+            const std::string name = object_name(object);
+            try {
+                ClassicFloatCoilModule coil{
+                    name,
+                    compile_bound(
+                        object, required_attribute(object, "mask")),
+                    compile_bound(
+                        object, required_attribute(object, "count")),
+                    compile_bound(
+                        object, required_attribute(object, "countScale")),
+                    compile_bound(
+                        object, required_attribute(object, "radius")),
+                    compile_bound(
+                        object, required_attribute(object, "radiusScale"))};
+                bool valid = true;
+                valid &= validate_inputs(coil.mask, result.fallback_reasons);
+                valid &= validate_inputs(coil.count, result.fallback_reasons);
+                valid &= validate_inputs(
+                    coil.count_scale, result.fallback_reasons);
+                valid &= validate_inputs(coil.radius, result.fallback_reasons);
+                valid &= validate_inputs(
+                    coil.radius_scale, result.fallback_reasons);
+                if (valid) {
+                    const std::uint32_t index = static_cast<std::uint32_t>(
+                        result.coils.size());
+                    result.coils.emplace_back(std::move(coil));
+                    result.effects.push_back(
+                        {ClassicFloatEffectType::Coil, index});
+                }
+            } catch (const std::exception &error) {
+                result.fallback_reasons.push_back(
+                    "CoilFXModule " + name + ": " + error.what());
             }
             continue;
         }
@@ -1535,9 +1703,17 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
     }
     for (const ClassicFloatClumpModule &clump : result.clumps) {
         const ClassicFloatRuntimeExpression *expressions[]{
-            &clump.mask, &clump.clump, &clump.clump_scale, &clump.cut,
-            &clump.noise, &clump.noise_scale, &clump.noise_frequency,
-            &clump.noise_correlation};
+            &clump.mask, &clump.clump, &clump.clump_scale, &clump.copy,
+            &clump.copy_scale, &clump.cut, &clump.noise, &clump.noise_scale,
+            &clump.noise_frequency, &clump.noise_correlation};
+        for (const auto *expression : expressions) {
+            needs_stray |= expression_uses_stray(*expression);
+        }
+    }
+    for (const ClassicFloatCoilModule &coil : result.coils) {
+        const ClassicFloatRuntimeExpression *expressions[]{
+            &coil.mask, &coil.count, &coil.count_scale, &coil.radius,
+            &coil.radius_scale};
         for (const auto *expression : expressions) {
             needs_stray |= expression_uses_stray(*expression);
         }
@@ -1607,9 +1783,17 @@ ClassicFloatRuntimePlan compile_xgen_classic_float_runtime_plan(
     }
     for (const ClassicFloatClumpModule &clump : result.clumps) {
         const ClassicFloatRuntimeExpression *expressions[]{
-            &clump.mask, &clump.clump, &clump.clump_scale, &clump.cut,
-            &clump.noise, &clump.noise_scale, &clump.noise_frequency,
-            &clump.noise_correlation};
+            &clump.mask, &clump.clump, &clump.clump_scale, &clump.copy,
+            &clump.copy_scale, &clump.cut, &clump.noise, &clump.noise_scale,
+            &clump.noise_frequency, &clump.noise_correlation};
+        for (const auto *expression : expressions) {
+            result.frame_varying |= expression_uses_frame(*expression);
+        }
+    }
+    for (const ClassicFloatCoilModule &coil : result.coils) {
+        const ClassicFloatRuntimeExpression *expressions[]{
+            &coil.mask, &coil.count, &coil.count_scale, &coil.radius,
+            &coil.radius_scale};
         for (const auto *expression : expressions) {
             result.frame_varying |= expression_uses_frame(*expression);
         }
@@ -1667,10 +1851,10 @@ void apply_xgen_classic_float_runtime_plan_cpu(
         throw std::invalid_argument(
             "Classic runtime radius scale and frame must be finite");
     }
-    if (!plan.noises.empty() &&
+    if ((!plan.noises.empty() || !plan.coils.empty()) &&
         surface_tangents.size() != curves.strand_count) {
         throw std::invalid_argument(
-            "Classic NoiseFX needs one surface tangent per strand");
+            "Classic NoiseFX/CoilFX needs one surface tangent per strand");
     }
     if (!noise_domain_positions.empty() &&
         noise_domain_positions.size() != curves.strand_count) {
@@ -1702,10 +1886,20 @@ void apply_xgen_classic_float_runtime_plan_cpu(
         needs_random_prefix |= clump.mask.program.random_call_count != 0u ||
             clump.clump.program.random_call_count != 0u ||
             clump.clump_scale.program.random_call_count != 0u ||
+            clump.copy.program.random_call_count != 0u ||
+            clump.copy_scale.program.random_call_count != 0u ||
+            clump.cut.program.random_call_count != 0u ||
             clump.noise.program.random_call_count != 0u ||
             clump.noise_scale.program.random_call_count != 0u ||
             clump.noise_frequency.program.random_call_count != 0u ||
             clump.noise_correlation.program.random_call_count != 0u;
+    }
+    for (const ClassicFloatCoilModule &coil : plan.coils) {
+        needs_random_prefix |= coil.mask.program.random_call_count != 0u ||
+            coil.count.program.random_call_count != 0u ||
+            coil.count_scale.program.random_call_count != 0u ||
+            coil.radius.program.random_call_count != 0u ||
+            coil.radius_scale.program.random_call_count != 0u;
     }
     if (needs_random_prefix &&
         random_prefixes.size() != curves.strand_count) {
@@ -1827,9 +2021,18 @@ void apply_xgen_classic_float_runtime_plan_cpu(
     }
     for (const ClassicFloatClumpModule &clump : plan.clumps) {
         const ClassicFloatRuntimeExpression *expressions[] = {
-            &clump.mask, &clump.clump, &clump.clump_scale, &clump.cut,
-            &clump.noise, &clump.noise_scale, &clump.noise_frequency,
-            &clump.noise_correlation};
+            &clump.mask, &clump.clump, &clump.clump_scale, &clump.copy,
+            &clump.copy_scale, &clump.cut, &clump.noise, &clump.noise_scale,
+            &clump.noise_frequency, &clump.noise_correlation};
+        for (const ClassicFloatRuntimeExpression *expression : expressions) {
+            scratch_size = std::max(
+                scratch_size, expression->program.instructions.size());
+        }
+    }
+    for (const ClassicFloatCoilModule &coil : plan.coils) {
+        const ClassicFloatRuntimeExpression *expressions[] = {
+            &coil.mask, &coil.count, &coil.count_scale, &coil.radius,
+            &coil.radius_scale};
         for (const ClassicFloatRuntimeExpression *expression : expressions) {
             scratch_size = std::max(
                 scratch_size, expression->program.instructions.size());
@@ -2036,12 +2239,25 @@ void apply_xgen_classic_float_runtime_plan_cpu(
                     }
                     const float amount = std::clamp(
                         raw_amount, 0.0f, 1.0f);
+                    const float raw_copy = evaluate(
+                        clump.copy, guide_context);
+                    if (!std::isfinite(raw_copy)) {
+                        throw std::runtime_error(
+                            "Classic ClumpingFX copy is non-finite");
+                    }
+                    const float copy_amount = std::clamp(
+                        raw_copy, 0.0f, 1.0f);
+                    const Vec3 strand_origin{
+                        points[0u].x, points[0u].y, points[0u].z};
                     for (std::uint32_t cv = 1u;
                          cv < curves.cvs_per_strand; ++cv) {
                         context.t = static_cast<float>(cv) /
                             static_cast<float>(curves.cvs_per_strand - 1u);
                         const float scale = evaluate(clump.clump_scale, context);
-                        if (!std::isfinite(scale)) {
+                        const float copy_scale = evaluate(
+                            clump.copy_scale, context);
+                        if (!std::isfinite(scale) ||
+                            !std::isfinite(copy_scale)) {
                             throw std::runtime_error(
                                 "Classic ClumpingFX scale is non-finite");
                         }
@@ -2049,11 +2265,18 @@ void apply_xgen_classic_float_runtime_plan_cpu(
                             ? goal_axis[cv] +
                                 (guide_root - coordinate_origin)
                             : goal_axis[cv] - coordinate_origin;
+                        const Vec3 copy_goal = local_guide
+                            ? strand_origin + goal_axis[cv]
+                            : strand_origin + (goal_axis[cv] - guide_root);
                         const Vec3 current{
                             points[cv].x, points[cv].y, points[cv].z};
+                        const float full_copy =
+                            mask * copy_amount * copy_scale;
+                        const Vec3 copied =
+                            current + (copy_goal - current) * full_copy;
                         const float full_clump =
                             mask * amount * (1.0f - 2.0f * scale);
-                        Vec3 offset = current - goal;
+                        Vec3 offset = copied - goal;
                         if (clump.volumize) {
                             const Vec3 guide_point = goal + coordinate_origin;
                             const Vec3 space_curve = cross(
@@ -2114,6 +2337,14 @@ void apply_xgen_classic_float_runtime_plan_cpu(
                 const float cut_parameter = cut_from_tip_and_rebuild(
                     points, std::max(amount, 0.0f), cut_source, resampled);
                 if (cut_parameter < 1.0e-4f) { keep[strand] = 0u; }
+                context.c_length = curve_spline_length(points);
+            } else if (effect.type == ClassicFloatEffectType::Coil) {
+                if (effect.module_index >= plan.coils.size()) {
+                    throw std::invalid_argument(
+                        "Classic CoilFX operation index is invalid");
+                }
+                apply_coil(points, plan.coils[effect.module_index], context,
+                           root.normal, surface_tangents[strand], scratch);
                 context.c_length = curve_spline_length(points);
             } else {
                 throw std::invalid_argument(

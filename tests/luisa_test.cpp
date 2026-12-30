@@ -455,7 +455,9 @@ float test_luisa_classic_effects(Device &device, Stream &stream) {
         {"mask", "0.75", 10u}, {"clump", "map('fixture')", 11u},
         {"clumpScale", "rampUI(0,0.25,1:1,0,1)", 12u},
         {"clumpVariance", "0", 13u}, {"cut", "0", 14u},
-        {"copy", "0", 15u}, {"copyVariance", "0", 16u},
+        {"copy", "0.35", 15u},
+        {"copyScale", "rampUI(0,0.2,1:1,0.9,1)", 15u},
+        {"copyVariance", "0", 16u},
         {"curl", "0", 17u}, {"offset", "0", 18u},
         {"flatness", "0", 19u}, {"frame", "0", 20u},
         {"noise", "stray()?0.02:0.01", 21u},
@@ -470,6 +472,12 @@ float test_luisa_classic_effects(Device &device, Stream &stream) {
         {"magnitudeScale", "rampUI(0,0,1:1,1,1)", 31u},
         {"frequency", "2.25", 32u}, {"correlation", "rand(0,100)", 33u},
         {"preserveLength", "35", 34u}, {"mode", "0", 35u}}, 27u});
+    description.objects.push_back({"CoilFXModule", {
+        {"active", "true", 35u}, {"name", "coil", 35u},
+        {"mask", "0.75", 35u}, {"count", "1.4", 35u},
+        {"countScale", "rampUI(0,0.7,1:1,1,1)", 35u},
+        {"radius", "0.06", 35u},
+        {"radiusScale", "rampUI(0,0.1,1:1,0.9,1)", 35u}}, 35u});
     description.objects.push_back({"CutFXModule", {
         {"active", "true", 36u}, {"name", "cut", 37u},
         {"amount", "0.05*$cLength", 38u},
@@ -478,8 +486,8 @@ float test_luisa_classic_effects(Device &device, Stream &stream) {
         nanoxgen::compile_xgen_classic_float_runtime_plan(description);
     if (!plan.lowering_complete() || !plan.stray_percentage ||
         plan.clumps.size() != 1u ||
-        plan.noises.size() != 1u || plan.cuts.size() != 1u ||
-        plan.effects.size() != 3u) {
+        plan.noises.size() != 1u || plan.coils.size() != 1u ||
+        plan.cuts.size() != 1u || plan.effects.size() != 4u) {
         throw std::runtime_error("Luisa Classic effects fixture did not lower");
     }
     if (!plan.clumps.front().volumize) {
@@ -654,6 +662,9 @@ float test_luisa_classic_effects(Device &device, Stream &stream) {
     auto noise = device.compile(
         nanoxgen::luisa_backend::make_classic_runtime_noise_kernel(
             plan, plan.noises.front(), cvs));
+    auto coil = device.compile(
+        nanoxgen::luisa_backend::make_classic_runtime_coil_kernel(
+            plan, plan.coils.front(), cvs));
     auto cut = device.compile(
         nanoxgen::luisa_backend::make_classic_runtime_cut_kernel(
             plan, plan.cuts.front(), cvs));
@@ -683,11 +694,14 @@ float test_luisa_classic_effects(Device &device, Stream &stream) {
            << noise(a, b, roots, runtime, ptex, tangent_buffer,
                     noise_domain_buffer, states, 0.0f)
                   .dispatch(strand_count)
-           << cut(b, a, roots, runtime, ptex, states, 0.0f)
+           << coil(b, a, roots, runtime, ptex, tangent_buffer,
+                   states, 0.0f)
                   .dispatch(strand_count)
-           << width(a, roots, runtime, ptex, states, 0.0f)
+           << cut(a, b, roots, runtime, ptex, states, 0.0f)
                   .dispatch(strand_count)
-           << a.copy_to(luisa::span{actual})
+           << width(b, roots, runtime, ptex, states, 0.0f)
+                  .dispatch(strand_count)
+           << b.copy_to(luisa::span{actual})
            << synchronize();
     float max_error = 0.0f;
     for (std::size_t index = 0u; index < actual.size(); ++index) {

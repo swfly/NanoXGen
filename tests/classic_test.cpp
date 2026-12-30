@@ -789,6 +789,255 @@ void test_float_runtime_clump() {
                             orig_straight.size() * sizeof(PackedCurvePoint)) == 0,
                 "ClumpingFX cut > guide_length must skip clumping");
     }
+
+    // ClumpingFXModule.copy + copyScale oracle parity:
+    // copy translates guide shape to strand root BEFORE clump/volumize/noise.
+    {
+        ClassicDescription copy_desc{};
+        copy_desc.name = "clumpCopy";
+        copy_desc.objects.push_back({"SplinePrimitive", {
+            {"fxCVCount", "5", 1u}}, 1u});
+        copy_desc.objects.push_back({"ClumpingFXModule", {
+            {"active", "true", 2u},
+            {"name", "ClumpingCopy", 3u},
+            {"mask", "0.8", 4u},
+            {"clump", "0.4", 5u},
+            {"clumpScale", "rampUI(0,0,1:1,1,1)", 6u},
+            {"copy", "0.5", 7u},
+            {"copyScale", "rampUI(0,0,1:1,1,1)", 8u},
+            {"cut", "0", 9u},
+            {"clumpVariance", "0", 10u},
+            {"copyVariance", "0", 11u},
+            {"curl", "0", 12u},
+            {"offset", "0", 13u},
+            {"flatness", "0", 14u},
+            {"frame", "0", 15u},
+            {"noise", "0", 16u},
+            {"noiseScale", "rampUI(0,0,1:1,0,1)", 17u},
+            {"noiseFrequency", "1", 18u},
+            {"noiseCorrelation", "0", 19u},
+            {"useControlMaps", "0", 20u}}, 2u});
+        const ClassicFloatRuntimePlan copy_plan =
+            compile_xgen_classic_float_runtime_plan(copy_desc);
+        require(copy_plan.lowering_complete() && copy_plan.clumps.size() == 1u,
+                "ClumpingFXModule copy/copyScale did not lower");
+        PackedGeneratedCurves strand{};
+        strand.strand_count = 1u;
+        strand.cvs_per_strand = 5u;
+        strand.point_counts = {5u};
+        strand.roots.resize(1u);
+        strand.roots[0].position = {2.0f, 0.0f, 1.0f};
+        strand.roots[0].normal = {0.0f, 1.0f, 0.0f};
+        const std::vector<PackedCurvePoint> initial_strand = {
+            {2.0f, 0.0f, 1.0f, 0.1f},
+            {2.0f, 1.0f, 1.0f, 0.1f},
+            {2.0f, 2.0f, 1.0f, 0.1f},
+            {2.0f, 3.0f, 1.0f, 0.1f},
+            {2.0f, 4.0f, 1.0f, 0.1f}};
+        strand.points = initial_strand;
+
+        ClassicClumpRuntimeData bent_guide{};
+        bent_guide.module_name = "ClumpingCopy";
+        bent_guide.cvs_per_guide = 5u;
+        bent_guide.guide_axes = {
+            {0.5f, 0.0f, -0.5f},
+            {0.7f, 1.0f, -0.4f},
+            {1.1f, 2.0f, -0.1f},
+            {1.6f, 2.9f, 0.3f},
+            {2.2f, 3.7f, 0.8f}};
+        bent_guide.guide_normals = {{0.0f, 1.0f, 0.0f}};
+        bent_guide.guide_tangents = {{1.0f, 0.0f, 0.0f}};
+        bent_guide.guide_uvs = {{0.25f, 0.5f}};
+        bent_guide.guide_face_ids = {0u};
+        bent_guide.guide_random_prefixes = {0u};
+        bent_guide.strand_guide_indices = {0u};
+        prepare_xgen_classic_clump_runtime_data(bent_guide);
+        const std::array bent_binding{bent_guide};
+
+        apply_xgen_classic_float_runtime_plan_cpu(
+            strand, copy_plan, 1.0f, {}, {}, {}, bent_binding);
+
+        const Vec3 guide_root = bent_guide.guide_render_axes.front();
+        const Vec3 strand_origin = {
+            initial_strand[0].x, initial_strand[0].y, initial_strand[0].z};
+        for (std::size_t cv = 0u; cv < 5u; ++cv) {
+            const float t = static_cast<float>(cv) / 4.0f;
+            const Vec3 cur{initial_strand[cv].x, initial_strand[cv].y,
+                           initial_strand[cv].z};
+            const Vec3 goal = bent_guide.guide_render_axes[cv];
+            Vec3 expected = cur;
+            if (cv > 0u) {
+                const float full_copy = 0.8f * 0.5f * t;
+                const Vec3 copy_goal = strand_origin + (goal - guide_root);
+                const Vec3 copied = cur + (copy_goal - cur) * full_copy;
+                const float full_clump = 0.8f * 0.4f * (1.0f - 2.0f * t);
+                expected = copied + (goal - copied) * full_clump;
+            }
+            require(std::abs(strand.points[cv].x - expected.x) < 1.0e-4f &&
+                        std::abs(strand.points[cv].y - expected.y) < 1.0e-4f &&
+                        std::abs(strand.points[cv].z - expected.z) < 1.0e-4f,
+                    "ClumpingFX copy + clump analytical parity mismatch");
+        }
+
+        // Clamping: copy > 1 clamps to 1, copy < 0 clamps to 0.
+        for (ClassicAttribute &attribute : copy_desc.objects[1].attributes) {
+            if (attribute.name == "mask") { attribute.value = "1"; }
+            if (attribute.name == "clump") { attribute.value = "0"; }
+            if (attribute.name == "copy") { attribute.value = "2.5"; }
+            if (attribute.name == "copyScale") {
+                attribute.value = "rampUI(0,1,1:1,1,1)";
+            }
+        }
+        const ClassicFloatRuntimePlan full_copy_plan =
+            compile_xgen_classic_float_runtime_plan(copy_desc);
+        strand.points = initial_strand;
+        apply_xgen_classic_float_runtime_plan_cpu(
+            strand, full_copy_plan, 1.0f, {}, {}, {}, bent_binding);
+        for (std::size_t cv = 1u; cv < 5u; ++cv) {
+            const Vec3 expected =
+                strand_origin + (bent_guide.guide_render_axes[cv] - guide_root);
+            require(std::abs(strand.points[cv].x - expected.x) < 1.0e-4f &&
+                        std::abs(strand.points[cv].y - expected.y) < 1.0e-4f &&
+                        std::abs(strand.points[cv].z - expected.z) < 1.0e-4f,
+                    "ClumpingFX copy > 1 did not clamp to 1.0");
+        }
+    }
+}
+
+void test_float_runtime_coil() {
+    ClassicDescription description{};
+    description.name = "coilTest";
+    description.objects.push_back({"SplinePrimitive", {
+        {"fxCVCount", "5", 1u}}, 1u});
+    description.objects.push_back({"CoilFXModule", {
+        {"active", "true", 2u},
+        {"name", "Coil1", 3u},
+        {"mask", "0.8", 4u},
+        {"count", "1.5", 5u},
+        {"countScale", "rampUI(0,0.75,1:1,1,1)", 6u},
+        {"radius", "0.4", 7u},
+        {"radiusScale", "rampUI(0,0.2,1:1,1,1)", 8u}}, 2u});
+    const ClassicFloatRuntimePlan plan =
+        compile_xgen_classic_float_runtime_plan(description);
+    require(plan.lowering_complete() && plan.coils.size() == 1u &&
+                plan.effects.size() == 1u &&
+                plan.effects.front().type == ClassicFloatEffectType::Coil,
+            "CoilFXModule did not lower into runtime plan");
+
+    PackedGeneratedCurves curves{};
+    curves.strand_count = 1u;
+    curves.cvs_per_strand = 5u;
+    curves.point_counts = {5u};
+    curves.roots.resize(1u);
+    curves.roots[0].position = {0.0f, 0.0f, 0.0f};
+    curves.roots[0].normal = {0.0f, 1.0f, 0.0f};
+    const std::vector<PackedCurvePoint> initial_points = {
+        {0.0f, 0.0f, 0.0f, 0.05f},
+        {0.1f, 1.0f, 0.05f, 0.05f},
+        {0.35f, 2.0f, 0.15f, 0.05f},
+        {0.7f, 2.8f, 0.35f, 0.05f},
+        {1.1f, 3.5f, 0.6f, 0.05f}};
+    curves.points = initial_points;
+    const std::vector<Vec3> tangents{{1.0f, 0.0f, 0.0f}};
+
+    apply_xgen_classic_float_runtime_plan_cpu(
+        curves, plan, 1.0f, tangents, {}, {}, {});
+
+    // Root CV must remain untouched and tip CVs must be coiled.
+    require(curves.points[0].x == initial_points[0].x &&
+                curves.points[0].y == initial_points[0].y &&
+                curves.points[0].z == initial_points[0].z,
+            "CoilFX modified root CV 0");
+    // Analytical check against Autodesk XGen 2024 CoilFXModule formula
+    // (uniform t = cv/(N-1), 2.5*pi per unit count, 2*countScale(t)-1).
+    float poly_len = 0.0f;
+    for (std::size_t i = 1u; i < 5u; ++i) {
+        const Vec3 d{initial_points[i].x - initial_points[i - 1u].x,
+                     initial_points[i].y - initial_points[i - 1u].y,
+                     initial_points[i].z - initial_points[i - 1u].z};
+        poly_len += std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    }
+    const auto normalize3 = [](Vec3 v) -> Vec3 {
+        const float len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        return len > 0.0f ? Vec3{v.x / len, v.y / len, v.z / len} : Vec3{};
+    };
+    const auto cross3 = [](Vec3 a, Vec3 b) -> Vec3 {
+        return {a.y * b.z - a.z * b.y,
+                a.z * b.x - a.x * b.z,
+                a.x * b.y - a.y * b.x};
+    };
+    const auto dot3 = [](Vec3 a, Vec3 b) -> float {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    };
+    const Vec3 surf_n{0.0f, 1.0f, 0.0f};
+    const Vec3 surf_u{1.0f, 0.0f, 0.0f};
+    Vec3 prior_T = normalize3(surf_n);
+    Vec3 transported_N = normalize3(surf_u);
+    float angle = 0.0f;
+    constexpr float kTwoPointFivePi = 7.8539816339744830962f;
+    for (std::size_t cv = 0u; cv < 5u; ++cv) {
+        Vec3 next_T = prior_T;
+        if (cv + 1u < 5u) {
+            const Vec3 seg{initial_points[cv + 1u].x - initial_points[cv].x,
+                           initial_points[cv + 1u].y - initial_points[cv].y,
+                           initial_points[cv + 1u].z - initial_points[cv].z};
+            next_T = normalize3(seg);
+        }
+        const Vec3 axis = cross3(prior_T, next_T);
+        const float axis_len_sq = dot3(axis, axis);
+        if (axis_len_sq >= 1.0e-12f) {
+            const Vec3 rot_axis = axis * (1.0f / std::sqrt(axis_len_sq));
+            const float rot_angle =
+                std::acos(std::clamp(dot3(prior_T, next_T), -1.0f, 1.0f));
+            const float c = std::cos(rot_angle);
+            const float s = std::sin(rot_angle);
+            transported_N = normalize3(
+                transported_N * c +
+                cross3(rot_axis, transported_N) * s +
+                rot_axis * (dot3(rot_axis, transported_N) * (1.0f - c)));
+        }
+        const Vec3 N = transported_N;
+        const Vec3 B = normalize3(cross3(N, next_T));
+        if (cv > 0u) {
+            const Vec3 p{initial_points[cv].x, initial_points[cv].y,
+                         initial_points[cv].z};
+            const Vec3 prev{initial_points[cv - 1u].x,
+                            initial_points[cv - 1u].y,
+                            initial_points[cv - 1u].z};
+            const Vec3 seg = p - prev;
+            const float seg_len = std::sqrt(dot3(seg, seg));
+            const float t = static_cast<float>(cv) / 4.0f;
+            const float count_scale = 0.75f + 0.25f * t;
+            const float radius_scale = 0.2f + 0.8f * t;
+            angle += (seg_len / poly_len) * kTwoPointFivePi * 1.5f * 0.8f *
+                     (2.0f * count_scale - 1.0f);
+            const float r = 0.4f * radius_scale * 0.8f;
+            const Vec3 offset =
+                (N * std::cos(angle) + B * std::sin(angle)) * r;
+            const Vec3 expected = p + offset;
+            require(std::abs(curves.points[cv].x - expected.x) < 1.0e-4f &&
+                        std::abs(curves.points[cv].y - expected.y) < 1.0e-4f &&
+                        std::abs(curves.points[cv].z - expected.z) < 1.0e-4f,
+                    "CoilFX analytical parity mismatch");
+        }
+        prior_T = next_T;
+    }
+
+    // No-op when mask, count, or radius <= 0.
+    for (const char *zero_attr : {"mask", "count", "radius"}) {
+        ClassicDescription zero_desc = description;
+        for (ClassicAttribute &attribute : zero_desc.objects[1].attributes) {
+            if (attribute.name == zero_attr) { attribute.value = "0"; }
+        }
+        const ClassicFloatRuntimePlan zero_plan =
+            compile_xgen_classic_float_runtime_plan(zero_desc);
+        curves.points = initial_points;
+        apply_xgen_classic_float_runtime_plan_cpu(
+            curves, zero_plan, 1.0f, tangents, {}, {}, {});
+        require(std::memcmp(curves.points.data(), initial_points.data(),
+                            initial_points.size() * sizeof(PackedCurvePoint)) == 0,
+                "CoilFX modified curve when mask/count/radius was 0");
+    }
 }
 
 void test_xpd3_reader() {
@@ -902,6 +1151,7 @@ int main() try {
     test_float_runtime_parallel_strands();
     test_float_runtime_spline_length_binding();
     test_float_runtime_clump();
+    test_float_runtime_coil();
     test_baked_noise_runtime_plan();
     test_xpd3_reader();
     std::cout << "Classic XGen parser tests passed\n";

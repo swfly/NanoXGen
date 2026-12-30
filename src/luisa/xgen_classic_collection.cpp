@@ -36,6 +36,9 @@ using NoiseShader = Shader1D<
     Buffer<float3>, Buffer<float3>, Buffer<float4>, float>;
 using BakedNoiseShader = Shader1D<
     Buffer<float4>, Buffer<float4>, ByteBuffer, Buffer<float3>, Buffer<float3>>;
+using CoilShader = Shader1D<
+    Buffer<float4>, Buffer<float4>, ByteBuffer, Buffer<uint>, Buffer<float>,
+    Buffer<float3>, Buffer<float4>, float>;
 using CutShader = PrimitiveShader;
 using ClumpShader = Shader1D<
     Buffer<float4>, Buffer<float4>, ByteBuffer, Buffer<uint>, Buffer<float>,
@@ -62,6 +65,7 @@ struct ClassicCollectionPipeline::Impl {
         std::vector<std::optional<BakedNoiseShader>> baked_noises;
         std::vector<std::optional<CutShader>> cuts;
         std::vector<std::optional<ClumpShader>> clumps;
+        std::vector<std::optional<CoilShader>> coils;
         std::optional<BaseShader> base;
         std::optional<PrimitiveShader> primitive;
         std::optional<WidthShader> width;
@@ -218,6 +222,25 @@ void ClassicCollectionPipeline::encode(
                 throw std::logic_error(
                     "Classic collection noise shader is missing");
             }
+        } else if (effect.type == ClassicFloatEffectType::Coil) {
+            if (effect.module_index >= pipeline.coils.size() ||
+                !pipeline.coils[effect.module_index]) {
+                throw std::logic_error(
+                    "Classic collection coil shader is missing");
+            }
+            const CoilShader &shader = *pipeline.coils[effect.module_index];
+            stream << (source_is_b
+                ? shader(
+                    resources.points_b, resources.points_a,
+                    resources.roots, resources.root_runtime,
+                    resources.runtime_inputs, resources.surface_tangents,
+                    resources.states, resources.frame)
+                : shader(
+                    resources.points_a, resources.points_b,
+                    resources.roots, resources.root_runtime,
+                    resources.runtime_inputs, resources.surface_tangents,
+                    resources.states, resources.frame))
+                .dispatch(strand_count);
         } else {
             if (effect.module_index >= pipeline.cuts.size() ||
                 !pipeline.cuts[effect.module_index]) {
@@ -357,6 +380,7 @@ ClassicCollectionPipeline compile_classic_collection(
         output.baked_noises.resize(input.runtime->noises.size());
         output.cuts.resize(input.runtime->cuts.size());
         output.clumps.resize(input.runtime->clumps.size());
+        output.coils.resize(input.runtime->coils.size());
     }
 
     std::unique_ptr<NanoXGenContext> owned_context;
@@ -426,6 +450,7 @@ ClassicCollectionPipeline compile_classic_collection(
         std::vector<bool> scheduled_noises(output.noises.size());
         std::vector<bool> scheduled_cuts(output.cuts.size());
         std::vector<bool> scheduled_clumps(output.clumps.size());
+        std::vector<bool> scheduled_coils(output.coils.size());
         for (const ClassicFloatEffect effect : runtime.effects) {
             if (effect.type == ClassicFloatEffectType::Noise) {
                 auto &slot = output.noises.at(effect.module_index);
@@ -462,6 +487,18 @@ ClassicCollectionPipeline compile_classic_collection(
                         "cut[" + std::to_string(effect.module_index) + "]",
                         make_classic_runtime_cut_kernel(
                             runtime, runtime.cuts.at(effect.module_index),
+                            input.cvs_per_strand),
+                        slot);
+                }
+            } else if (effect.type == ClassicFloatEffectType::Coil) {
+                auto &slot = output.coils.at(effect.module_index);
+                if (!scheduled_coils.at(effect.module_index)) {
+                    scheduled_coils[effect.module_index] = true;
+                    launch(
+                        output.name,
+                        "coil[" + std::to_string(effect.module_index) + "]",
+                        make_classic_runtime_coil_kernel(
+                            runtime, runtime.coils.at(effect.module_index),
                             input.cvs_per_strand),
                         slot);
                 }

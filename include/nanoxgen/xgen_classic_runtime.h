@@ -48,6 +48,8 @@ struct ClassicFloatClumpModule {
     ClassicFloatRuntimeExpression mask;
     ClassicFloatRuntimeExpression clump;
     ClassicFloatRuntimeExpression clump_scale;
+    ClassicFloatRuntimeExpression copy;
+    ClassicFloatRuntimeExpression copy_scale;
     ClassicFloatRuntimeExpression cut;
     ClassicFloatRuntimeExpression noise;
     ClassicFloatRuntimeExpression noise_scale;
@@ -57,6 +59,15 @@ struct ClassicFloatClumpModule {
     // The point/ID maps consumed by the runtime already encode the authored
     // control-map grouping. Retain the flag for diagnostics and cache keys.
     bool use_control_maps{};
+};
+
+struct ClassicFloatCoilModule {
+    std::string name;
+    ClassicFloatRuntimeExpression mask;
+    ClassicFloatRuntimeExpression count;
+    ClassicFloatRuntimeExpression count_scale;
+    ClassicFloatRuntimeExpression radius;
+    ClassicFloatRuntimeExpression radius_scale;
 };
 
 // Geometry binding for one compiled ClumpingFX module. Axes are stored
@@ -107,6 +118,7 @@ enum class ClassicFloatEffectType : std::uint8_t {
     Clump,
     Noise,
     Cut,
+    Coil,
 };
 
 struct ClassicFloatEffect {
@@ -143,6 +155,7 @@ struct ClassicFloatRuntimePlan {
     std::vector<ClassicFloatNoiseModule> noises;
     std::vector<ClassicFloatClumpModule> clumps;
     std::vector<ClassicFloatCutModule> cuts;
+    std::vector<ClassicFloatCoilModule> coils;
     std::vector<ClassicFloatEffect> effects;
     // PTEX paths referenced by map() calls, in the stable input order used by
     // every compiled expression. The core does not open these files: the

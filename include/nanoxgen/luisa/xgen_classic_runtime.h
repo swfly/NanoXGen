@@ -44,6 +44,15 @@ using ClassicRuntimeBakedNoiseKernel = luisa::compute::Kernel1D<void(
     luisa::compute::ByteBuffer,
     luisa::compute::Buffer<luisa::float3>,
     luisa::compute::Buffer<luisa::float3>)>;
+using ClassicRuntimeCoilKernel = luisa::compute::Kernel1D<void(
+    luisa::compute::Buffer<luisa::float4>,
+    luisa::compute::Buffer<luisa::float4>,
+    luisa::compute::ByteBuffer,
+    luisa::compute::Buffer<luisa::uint>,
+    luisa::compute::Buffer<float>,
+    luisa::compute::Buffer<luisa::float3>,
+    luisa::compute::Buffer<luisa::float4>,
+    float)>;
 using ClassicRuntimeWidthKernel = luisa::compute::Kernel1D<void(
     luisa::compute::Buffer<luisa::float4>,
     luisa::compute::ByteBuffer,
@@ -116,6 +125,11 @@ struct ClassicFloatRuntimeLuisaContext {
 
 [[nodiscard]] ClassicRuntimeBakedNoiseKernel
 make_classic_runtime_baked_noise_kernel(std::uint32_t cvs_per_strand);
+
+[[nodiscard]] ClassicRuntimeCoilKernel make_classic_runtime_coil_kernel(
+    const ClassicFloatRuntimePlan &plan,
+    const ClassicFloatCoilModule &coil,
+    std::uint32_t cvs_per_strand);
 
 [[nodiscard]] ClassicRuntimeWidthKernel make_classic_runtime_width_kernel(
     const ClassicFloatRuntimePlan &plan,
